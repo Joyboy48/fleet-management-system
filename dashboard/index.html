@@ -1,0 +1,1138 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fleet Management System</title>
+  <style>
+    /* ── Reset & Base ─────────────────────────────────────────────────────── */
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --surface2: #21262d;
+      --border: #30363d;
+      --accent: #58a6ff;
+      --accent-glow: rgba(88, 166, 255, .18);
+      --green: #3fb950;
+      --green-bg: rgba(63, 185, 80, .15);
+      --red: #f85149;
+      --red-bg: rgba(248, 81, 73, .15);
+      --yellow: #d29922;
+      --yellow-bg: rgba(210, 153, 34, .15);
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --font: 'Inter', system-ui, sans-serif;
+      --radius: 8px;
+      --radius-lg: 12px;
+    }
+
+    html {
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 14px;
+    }
+
+    /* ── Layout ───────────────────────────────────────────────────────────── */
+    body {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      min-height: 100vh;
+    }
+
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 56px;
+      position: sticky;
+      top: 0;
+      z-index: 100;
+    }
+
+    .logo {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+    }
+
+    .logo svg {
+      color: var(--accent);
+    }
+
+    .nav-links {
+      display: flex;
+      gap: 4px;
+    }
+
+    .nav-links a {
+      color: var(--muted);
+      text-decoration: none;
+      padding: 6px 12px;
+      border-radius: var(--radius);
+      font-size: 13px;
+      transition: all .15s;
+    }
+
+    .nav-links a:hover {
+      color: var(--text);
+      background: var(--surface2);
+    }
+
+    .status-bar {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .pulse {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      animation: pulse 2s infinite;
+    }
+
+    @keyframes pulse {
+
+      0%,
+      100% {
+        opacity: 1
+      }
+
+      50% {
+        opacity: .35
+      }
+    }
+
+    main {
+      padding: 24px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      grid-template-rows: auto auto auto;
+      gap: 20px;
+      max-width: 1400px;
+      margin: 0 auto;
+      width: 100%;
+    }
+
+    /* ── Cards ────────────────────────────────────────────────────────────── */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+    }
+
+    .card-header {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .card-title {
+      font-weight: 600;
+      font-size: 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .card-title svg {
+      color: var(--accent);
+    }
+
+    .card-body {
+      padding: 20px;
+    }
+
+    /* ── Fleet Status ─────────────────────────────────────────────────────── */
+    #fleet-section {
+      grid-column: 1 / -1;
+    }
+
+    .fleet-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+      gap: 12px;
+    }
+
+    .node-card {
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      position: relative;
+    }
+
+    .node-delete-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 14px;
+      line-height: 1;
+      padding: 4px;
+      border-radius: 4px;
+      transition: all .2s;
+    }
+
+    .node-delete-btn:hover {
+      background: rgba(255, 60, 60, 0.1);
+      color: var(--red);
+    }
+
+    .node-card::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: var(--border);
+      transition: background .3s;
+    }
+
+    .node-card.up::before {
+      background: var(--green);
+    }
+
+    .node-card.down::before {
+      background: var(--red);
+    }
+
+    .node-card:hover {
+      border-color: var(--accent);
+      transform: translateY(-1px);
+    }
+
+    .node-name {
+      font-weight: 700;
+      font-size: 16px;
+      margin-bottom: 4px;
+    }
+
+    .node-detail {
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 10px;
+      border-radius: 20px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: .5px;
+      text-transform: uppercase;
+    }
+
+    .badge-up {
+      background: var(--green-bg);
+      color: var(--green);
+    }
+
+    .badge-down {
+      background: var(--red-bg);
+      color: var(--red);
+    }
+
+    .badge-unknown {
+      background: var(--yellow-bg);
+      color: var(--yellow);
+    }
+
+    .refresh-info {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    /* ── Forms ────────────────────────────────────────────────────────────── */
+    .form-group {
+      margin-bottom: 14px;
+    }
+
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+
+    input,
+    select {
+      width: 100%;
+      padding: 8px 12px;
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      color: var(--text);
+      font-size: 13px;
+      font-family: var(--font);
+      transition: border-color .15s;
+      outline: none;
+    }
+
+    input:focus,
+    select:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-glow);
+    }
+
+    input::placeholder {
+      color: var(--muted);
+    }
+
+    .form-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+
+    .form-row-3 {
+      display: grid;
+      grid-template-columns: 2fr 1fr 1fr;
+      gap: 12px;
+    }
+
+    button {
+      width: 100%;
+      padding: 9px 16px;
+      background: var(--accent);
+      border: none;
+      border-radius: var(--radius);
+      color: #0d1117;
+      font-weight: 700;
+      font-size: 13px;
+      font-family: var(--font);
+      cursor: pointer;
+      transition: all .15s;
+    }
+
+    button:hover {
+      filter: brightness(1.1);
+      transform: translateY(-1px);
+    }
+
+    button:active {
+      transform: translateY(0);
+    }
+
+    button:disabled {
+      opacity: .5;
+      cursor: not-allowed;
+      transform: none;
+    }
+
+    button.btn-secondary {
+      background: var(--surface2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    button.btn-secondary:hover {
+      border-color: var(--accent);
+    }
+
+    /* ── Terminal output ──────────────────────────────────────────────────── */
+    .terminal {
+      background: #010409;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      font-family: 'Fira Code', 'Consolas', monospace;
+      font-size: 12px;
+      line-height: 1.6;
+      min-height: 120px;
+      max-height: 300px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      color: #c9d1d9;
+    }
+
+    .terminal .prompt {
+      color: var(--green);
+    }
+
+    .terminal .output {
+      color: #c9d1d9;
+    }
+
+    .terminal .error {
+      color: var(--red);
+    }
+
+    .terminal .info {
+      color: var(--accent);
+    }
+
+    /* ── Grafana embed ────────────────────────────────────────────────────── */
+    #grafana-section {
+      grid-column: 1 / -1;
+    }
+
+    .grafana-frame {
+      width: 100%;
+      height: 600px;
+      border: none;
+      border-radius: var(--radius);
+      background: var(--surface2);
+    }
+
+    .grafana-fallback {
+      height: 600px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      color: var(--muted);
+      background: var(--surface2);
+      border-radius: var(--radius);
+    }
+
+    .grafana-fallback a {
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 600;
+      padding: 10px 24px;
+      border: 1px solid var(--accent);
+      border-radius: var(--radius);
+      transition: all .15s;
+    }
+
+    .grafana-fallback a:hover {
+      background: var(--accent-glow);
+    }
+
+    /* ── Links bar ────────────────────────────────────────────────────────── */
+    #links-section {
+      grid-column: 1 / -1;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+
+    .link-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 16px 20px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      text-decoration: none;
+      color: var(--text);
+      transition: all .2s;
+    }
+
+    .link-card:hover {
+      border-color: var(--accent);
+      background: var(--surface2);
+      transform: translateY(-1px);
+    }
+
+    .link-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--accent-glow);
+      color: var(--accent);
+      font-size: 20px;
+      flex-shrink: 0;
+    }
+
+    .link-label {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .link-title {
+      font-weight: 600;
+    }
+
+    /* ── Toast notifications ──────────────────────────────────────────────── */
+    #toast-container {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 9999;
+    }
+
+    .toast {
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+      font-size: 13px;
+      max-width: 320px;
+      animation: slideIn .2s ease;
+    }
+
+    .toast.success {
+      border-left: 3px solid var(--green);
+    }
+
+    .toast.error {
+      border-left: 3px solid var(--red);
+    }
+
+    @keyframes slideIn {
+      from {
+        transform: translateX(20px);
+        opacity: 0;
+      }
+
+      to {
+        transform: translateX(0);
+        opacity: 1;
+      }
+    }
+
+    /* ── Misc ─────────────────────────────────────────────────────────────── */
+    .section-badge {
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--surface2);
+      padding: 2px 8px;
+      border-radius: 20px;
+      border: 1px solid var(--border);
+    }
+
+    .loading {
+      color: var(--muted);
+      font-style: italic;
+    }
+
+    code {
+      background: var(--surface2);
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 12px;
+    }
+
+    @media (max-width: 900px) {
+      main {
+        grid-template-columns: 1fr;
+      }
+
+      #fleet-section,
+      #grafana-section,
+      #links-section {
+        grid-column: 1;
+      }
+
+      #links-section {
+        grid-template-columns: 1fr;
+      }
+
+      .form-row,
+      .form-row-3 {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+
+<body>
+
+  <!-- ── Header ─────────────────────────────────────────────────────────────── -->
+  <header>
+    <div class="logo">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+        stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2" y="3" width="20" height="14" rx="2" />
+        <line x1="8" y1="21" x2="16" y2="21" />
+        <line x1="12" y1="17" x2="12" y2="21" />
+      </svg>
+      Fleet Management System
+    </div>
+    <nav class="nav-links">
+      <a href="#fleet-section">Fleet Status</a>
+      <a href="#ssh-section">SSH</a>
+      <a href="#register-section">Register</a>
+      <a href="#grafana-section">Grafana</a>
+    </nav>
+    <div class="status-bar">
+      <span id="clock" style="font-family:monospace"></span>
+      <span class="pulse" id="live-dot" title="Live"></span>
+      <span id="refresh-countdown">Auto-refresh in 5s</span>
+    </div>
+  </header>
+
+  <main>
+
+    <!-- ── Fleet Status Card ──────────────────────────────────────────────────── -->
+    <section class="card" id="fleet-section">
+      <div class="card-header">
+        <div class="card-title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10" />
+            <line x1="2" y1="12" x2="22" y2="12" />
+            <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+          </svg>
+          Fleet Status
+        </div>
+        <span class="refresh-info" id="last-refresh">Loading…</span>
+      </div>
+      <div class="card-body">
+        <div class="fleet-grid" id="fleet-grid">
+          <span class="loading">Connecting to Fleet Controller…</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── SSH Command ─────────────────────────────────────────────────────────── -->
+    <section class="card" id="ssh-section">
+      <div class="card-header">
+        <div class="card-title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="4 17 10 11 4 5" />
+            <line x1="12" y1="19" x2="20" y2="19" />
+          </svg>
+          Remote SSH Command
+        </div>
+        <span class="section-badge">POST /command</span>
+      </div>
+      <div class="card-body">
+        <div class="form-row">
+          <div class="form-group">
+            <label for="ssh-host">Host / IP</label>
+            <input type="text" id="ssh-host" placeholder="localhost" value="localhost">
+          </div>
+          <div class="form-group">
+            <label for="ssh-port">SSH Port</label>
+            <input type="number" id="ssh-port" placeholder="22" value="22">
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="ssh-user">Username</label>
+            <input type="text" id="ssh-user" placeholder="root">
+          </div>
+          <div class="form-group">
+            <label for="ssh-pass">Password</label>
+            <input type="password" id="ssh-pass" placeholder="••••••••">
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="ssh-cmd">Command</label>
+          <input type="text" id="ssh-cmd" placeholder="uptime" value="uptime">
+        </div>
+        <button id="ssh-btn" onclick="runSSH()">▶ Execute Command</button>
+
+        <div style="margin-top:14px">
+          <label>Output</label>
+          <div class="terminal" id="ssh-output"><span class="info">Ready. Output will appear here.</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Register Node ───────────────────────────────────────────────────────── -->
+    <section class="card" id="register-section">
+      <div class="card-header">
+        <div class="card-title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+            <path d="M4.93 4.93a10 10 0 0 0 0 14.14" />
+          </svg>
+          Register New Node
+        </div>
+        <span class="section-badge">POST /register</span>
+      </div>
+      <div class="card-body">
+        <div class="form-group">
+          <label for="reg-name">Node Name</label>
+          <input type="text" id="reg-name" placeholder="node6">
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="reg-ip">IP Address</label>
+            <input type="text" id="reg-ip" placeholder="localhost" value="localhost">
+          </div>
+          <div class="form-group">
+            <label for="reg-port">Exporter Port</label>
+            <input type="number" id="reg-port" placeholder="9106" value="9106">
+          </div>
+        </div>
+
+        <div style="font-size: 13px; font-weight: 600; color: var(--accent); margin-top: 10px; margin-bottom: 8px;">
+          Auto-Start Exporter (Optional)
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="reg-user">SSH Username</label>
+            <input type="text" id="reg-user" placeholder="root (leave blank to skip)">
+          </div>
+          <div class="form-group">
+            <label for="reg-pass">SSH Password</label>
+            <input type="password" id="reg-pass" placeholder="••••••••">
+          </div>
+        </div>
+
+        <button id="reg-btn" onclick="registerNode()">＋ Register Node</button>
+
+        <div style="margin-top:14px">
+          <label>Result</label>
+          <div class="terminal" id="reg-output"><span class="info">Ready.</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Grafana Dashboard ───────────────────────────────────────────────────── -->
+    <section class="card" id="grafana-section">
+      <div class="card-header">
+        <div class="card-title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+          </svg>
+          Grafana Metrics Dashboard
+        </div>
+        <div style="display:flex;gap:10px;align-items:center">
+          <span id="grafana-status" class="section-badge">Connecting…</span>
+          <a href="http://localhost:3001" target="_blank"
+            style="font-size:12px;color:var(--accent);text-decoration:none;">Open full ↗</a>
+        </div>
+      </div>
+      <div class="card-body" style="padding:0;position:relative">
+        <!-- Grafana iframe — requires allow_embedding=true + anonymous auth in Grafana -->
+        <iframe id="grafana-iframe" class="grafana-frame"
+          src="http://localhost:3001/d/fleet-node-overview?orgId=1&refresh=15s&kiosk&theme=dark"
+          title="Grafana — Fleet Node Overview"></iframe>
+        <!-- Fallback shown if Grafana isn't running or embedding is blocked -->
+        <div class="grafana-fallback" id="grafana-fallback" style="display:none">
+          <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"
+            stroke-linecap="round" stroke-linejoin="round" style="color:var(--muted)">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+          </svg>
+          <div style="text-align:center">
+            <div style="font-weight:600;margin-bottom:6px">Grafana is not reachable</div>
+            <div style="font-size:12px;color:var(--muted);line-height:1.7">
+              Start Grafana with embedding enabled:<br>
+              <code style="font-size:11px">GF_SECURITY_ALLOW_EMBEDDING=true</code><br>
+              <code style="font-size:11px">GF_AUTH_ANONYMOUS_ENABLED=true</code><br><br>
+              Or run: <code style="font-size:11px">./scripts/start_system.sh</code>
+            </div>
+          </div>
+          <div style="display:flex;gap:10px">
+            <a href="http://localhost:3001" target="_blank">Open Grafana →</a>
+            <button class="btn-secondary" onclick="retryGrafana()" style="width:auto;padding:10px 20px">Retry</button>
+          </div>
+          <!-- Live fallback: raw Prometheus metrics table -->
+          <div id="prom-fallback" style="width:100%;max-width:700px;text-align:left;margin-top:8px"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Quick Links ──────────────────────────────────────────────────────────── -->
+    <section id="links-section">
+      <a class="link-card" href="http://localhost:8000/nodes" target="_blank">
+        <div class="link-icon">⚙</div>
+        <div>
+          <div class="link-title">Controller API</div>
+          <div class="link-label">localhost:8000</div>
+        </div>
+      </a>
+      <a class="link-card" href="http://localhost:9090/targets" target="_blank">
+        <div class="link-icon">📡</div>
+        <div>
+          <div class="link-title">Prometheus Targets</div>
+          <div class="link-label">localhost:9090</div>
+        </div>
+      </a>
+      <a class="link-card" href="http://localhost:3001" target="_blank">
+        <div class="link-icon">📊</div>
+        <div>
+          <div class="link-title">Grafana Dashboards</div>
+          <div class="link-label">localhost:3001 • admin/admin</div>
+        </div>
+      </a>
+    </section>
+
+  </main>
+
+  <div id="toast-container"></div>
+
+  <script>
+    const CONTROLLER = 'http://localhost:8000';
+    let countdown = 5;
+    let countdownTimer;
+
+    // ── Clock ─────────────────────────────────────────────────────────────────
+    function updateClock() {
+      document.getElementById('clock').textContent =
+        new Date().toLocaleTimeString('en-IN', { hour12: false });
+    }
+    setInterval(updateClock, 1000);
+    updateClock();
+
+    // ── Toast ─────────────────────────────────────────────────────────────────
+    function toast(msg, type = 'success') {
+      const el = document.createElement('div');
+      el.className = `toast ${type}`;
+      el.textContent = msg;
+      document.getElementById('toast-container').appendChild(el);
+      setTimeout(() => el.remove(), 3500);
+    }
+
+    // ── Fleet status polling ──────────────────────────────────────────────────
+    async function fetchNodes() {
+      const grid = document.getElementById('fleet-grid');
+      try {
+        const res = await fetch(`${CONTROLLER}/nodes`, { signal: AbortSignal.timeout(4000) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const nodes = await res.json();
+
+        if (nodes.length === 0) {
+          grid.innerHTML = '<span class="loading">No nodes registered yet.</span>';
+          return;
+        }
+
+        grid.innerHTML = nodes.map(n => {
+          const cls = n.status === 'UP' ? 'up'
+            : n.status === 'DOWN' ? 'down'
+              : '';
+          const badge = n.status === 'UP' ? 'badge-up'
+            : n.status === 'DOWN' ? 'badge-down'
+              : 'badge-unknown';
+          const dot = n.status === 'DOWN' ? '●'
+            : n.status === 'UP' ? '●'
+              : '○';
+          return `
+          <div class="node-card ${cls}">
+            <div class="node-delete-btn" title="Remove node" onclick="removeNode('${n.name}')">✕</div>
+            <div class="node-name">${escHtml(n.name)}</div>
+            <div class="node-detail">${escHtml(n.ip)}:<code>${n.port}</code></div>
+            <span class="badge ${badge}">${dot} ${n.status}</span>
+          </div>`;
+        }).join('');
+
+        document.getElementById('last-refresh').textContent =
+          `Updated ${new Date().toLocaleTimeString('en-IN', { hour12: false })}`;
+        document.getElementById('live-dot').style.background = 'var(--green)';
+
+      } catch (e) {
+        document.getElementById('live-dot').style.background = 'var(--red)';
+        document.getElementById('last-refresh').textContent = 'Controller unreachable';
+        if (grid.innerHTML.includes('Loading') || grid.innerHTML.includes('Connecting')) {
+          grid.innerHTML = `<span style="color:var(--red)">⚠ Cannot reach Controller at ${CONTROLLER}.<br>Is it running?</span>`;
+        }
+      }
+    }
+
+    function startCountdown() {
+      clearInterval(countdownTimer);
+      countdown = 5;
+      const el = document.getElementById('refresh-countdown');
+      countdownTimer = setInterval(() => {
+        countdown--;
+        el.textContent = `Auto-refresh in ${countdown}s`;
+        if (countdown <= 0) {
+          clearInterval(countdownTimer);
+          fetchNodes().then(() => startCountdown());
+        }
+      }, 1000);
+    }
+
+    fetchNodes();
+    startCountdown();
+
+    // ── SSH Command ────────────────────────────────────────────────────────────
+    async function runSSH() {
+      const host = document.getElementById('ssh-host').value.trim();
+      const port = parseInt(document.getElementById('ssh-port').value) || 22;
+      const user = document.getElementById('ssh-user').value.trim();
+      const pass = document.getElementById('ssh-pass').value;
+      const command = document.getElementById('ssh-cmd').value.trim();
+      const out = document.getElementById('ssh-output');
+      const btn = document.getElementById('ssh-btn');
+
+      if (!host || !user || !command) {
+        toast('Host, user, and command are required', 'error');
+        return;
+      }
+
+      btn.disabled = true;
+      btn.textContent = '⏳ Running…';
+      out.innerHTML = `<span class="prompt">$ ${escHtml(command)}</span>\n<span class="info">Connecting to ${escHtml(user)}@${escHtml(host)}…</span>`;
+
+      try {
+        const res = await fetch(`${CONTROLLER}/command`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ host, ssh_port: port, user, password: pass, command }),
+          signal: AbortSignal.timeout(15000)
+        });
+
+        const data = await res.json();
+
+        if (!res.ok) {
+          out.innerHTML = `<span class="prompt">$ ${escHtml(command)}</span>\n<span class="error">${escHtml(data.error || 'Request failed')}</span>`;
+          toast('Command failed', 'error');
+        } else {
+          const output = data.output || '(no output)';
+          out.innerHTML = `<span class="prompt">$ ${escHtml(command)}</span>\n<span class="output">${escHtml(output)}</span>`;
+          toast('Command executed');
+        }
+      } catch (e) {
+        out.innerHTML = `<span class="error">Error: ${escHtml(e.message)}</span>`;
+        toast('Connection failed', 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '▶  Execute Command';
+      }
+    }
+
+    // ── Register Node ──────────────────────────────────────────────────────────
+    async function registerNode() {
+      const name = document.getElementById('reg-name').value.trim();
+      const ip = document.getElementById('reg-ip').value.trim();
+      const port = parseInt(document.getElementById('reg-port').value);
+      const ssh_user = document.getElementById('reg-user').value.trim();
+      const ssh_pass = document.getElementById('reg-pass').value;
+      const out = document.getElementById('reg-output');
+      const btn = document.getElementById('reg-btn');
+
+      if (!name || !ip || !port) {
+        toast('Name, IP, and port are required', 'error');
+        return;
+      }
+
+      btn.disabled = true;
+      btn.textContent = '⏳ Registering…';
+      if (ssh_user) {
+        out.innerHTML = `<span class="info">Registering ${escHtml(name)}...\nAuto-starting exporter via SSH on ${escHtml(ip)}... (this may take a few seconds)</span>`;
+      } else {
+        out.innerHTML = `<span class="info">Registering ${escHtml(name)} at ${escHtml(ip)}:${port}…</span>`;
+      }
+
+      try {
+        const payload = { name, ip, port };
+        if (ssh_user) {
+          payload.ssh_user = ssh_user;
+          payload.ssh_password = ssh_pass;
+        }
+
+        const res = await fetch(`${CONTROLLER}/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(15000)
+        });
+
+        const data = await res.json();
+
+        if (!res.ok) {
+          out.innerHTML = `<span class="error">✗ ${escHtml(data.error || 'Registration failed')}</span>`;
+          toast(data.error || 'Registration failed', 'error');
+        } else {
+          if (data.ssh_auto_start) {
+            out.innerHTML += `\n\n<span style="color:var(--accent)">[SSH Execution]</span>\n<span class="output">${escHtml(data.ssh_output || 'No output')}</span>`;
+          }
+          toast(`Node ${name} registered!`);
+          // Force immediate refresh
+          clearInterval(countdownTimer);
+          await fetchNodes();
+          startCountdown();
+        }
+      } catch (e) {
+        out.innerHTML = `<span class="error">Error: ${escHtml(e.message)}</span>`;
+        toast('Registration failed', 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '＋  Register Node';
+      }
+    }
+
+    // ── Remove Node ────────────────────────────────────────────────────────────
+    async function removeNode(name) {
+      if (!confirm(`Are you sure you want to remove node "${name}"? This stops monitoring for it.`)) {
+        return;
+      }
+
+      const payload = {};
+      const wantDockerCleanup = confirm(`Do you also want to stop and remove the Docker container for "${name}" on the remote server?\n\nClick OK to enter SSH credentials, or Cancel to only remove it from the dashboard.`);
+      if (wantDockerCleanup) {
+        const user = prompt("Enter SSH Username (e.g. root):");
+        if (user) {
+          const pass = prompt("Enter SSH Password:");
+          payload.ssh_user = user;
+          payload.ssh_password = pass || "";
+        } else {
+          // If they wanted docker cleanup but cancelled the user prompt, abort the entire deletion
+          return;
+        }
+      }
+
+      try {
+        const res = await fetch(`${CONTROLLER}/nodes/${encodeURIComponent(name)}`, {
+          method: 'DELETE',
+          headers: Object.keys(payload).length > 0 ? { 'Content-Type': 'application/json' } : {},
+          body: Object.keys(payload).length > 0 ? JSON.stringify(payload) : undefined,
+          signal: AbortSignal.timeout(15000)
+        });
+
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+
+        const resData = await res.json().catch(() => ({}));
+        if (resData.ssh_cleanup) {
+          toast(`Node ${name} removed & container stopped! Check SSH Output in command tab if needed.`);
+          console.log("SSH Cleanup Output:", resData.ssh_output);
+        } else {
+          toast(`Node ${name} removed from dashboard`);
+        }
+
+        // Immediate refresh to make the node disappear via API changes
+        clearInterval(countdownTimer);
+        await fetchNodes();
+        startCountdown();
+      } catch (e) {
+        toast(`Failed to remove node: ${e.message}`, 'error');
+      }
+    }
+
+    // ── Grafana iframe: detect blocked embedding ─────────────────────────────
+    // An iframe blocked by X-Frame-Options never fires onerror — we detect it
+    // by checking if Grafana itself is reachable, and separately checking if the
+    // iframe actually rendered content via a timed load event.
+    let grafanaLoaded = false;
+
+    document.getElementById('grafana-iframe').addEventListener('load', () => {
+      grafanaLoaded = true;
+      document.getElementById('grafana-status').textContent = 'Live';
+      document.getElementById('grafana-status').style.color = 'var(--green)';
+    });
+
+    function showGrafanaFallback() {
+      document.getElementById('grafana-iframe').style.display = 'none';
+      document.getElementById('grafana-fallback').style.display = 'flex';
+      document.getElementById('grafana-status').textContent = 'Unreachable';
+      document.getElementById('grafana-status').style.color = 'var(--red)';
+      // Load prometheus metrics as a fallback table
+      loadPromFallback();
+    }
+
+    function retryGrafana() {
+      grafanaLoaded = false;
+      const iframe = document.getElementById('grafana-iframe');
+      iframe.style.display = 'block';
+      document.getElementById('grafana-fallback').style.display = 'none';
+      document.getElementById('grafana-status').textContent = 'Retrying…';
+      // Reload by re-setting src
+      iframe.src = iframe.src;
+      setTimeout(checkGrafanaLoad, 5000);
+    }
+
+    function checkGrafanaLoad() {
+      if (!grafanaLoaded) {
+        // iframe fired "load" but the page might have been a login redirect.
+        // We do a quick HEAD to see if Grafana is actually reachable.
+        fetch('http://localhost:3001/api/health', { signal: AbortSignal.timeout(3000) })
+          .then(r => {
+            if (r.ok) {
+              // Grafana is up but embedding may be blocked — show status
+              document.getElementById('grafana-status').textContent = 'Embedding blocked';
+              document.getElementById('grafana-status').style.color = 'var(--yellow)';
+            } else {
+              showGrafanaFallback();
+            }
+          })
+          .catch(() => showGrafanaFallback());
+      }
+    }
+
+    // Check 4 seconds after page load
+    setTimeout(checkGrafanaLoad, 4000);
+
+    // ── Prometheus fallback metrics table ─────────────────────────────────────
+    async function loadPromFallback() {
+      const el = document.getElementById('prom-fallback');
+      const queries = [
+        { label: 'CPU Usage %', q: '100-(avg by(instance)(rate(node_cpu_seconds_total{mode="idle"}[2m]))*100)' },
+        { label: 'Memory Used %', q: '(1-(node_memory_MemAvailable_bytes/node_memory_MemTotal_bytes))*100' },
+        { label: 'Disk Used %', q: '(1-node_filesystem_avail_bytes{fstype!~"tmpfs|overlay",mountpoint="/"}/node_filesystem_size_bytes{fstype!~"tmpfs|overlay",mountpoint="/"})*100' },
+        { label: 'Load Avg (1m)', q: 'node_load1' },
+      ];
+
+      let html = '<table style="width:100%;border-collapse:collapse;font-size:12px;">';
+      html += '<tr style="color:var(--muted);border-bottom:1px solid var(--border)"><th style="text-align:left;padding:6px 8px">Metric</th><th style="text-align:left;padding:6px 8px">Instance</th><th style="text-align:right;padding:6px 8px">Value</th></tr>';
+
+      for (const { label, q } of queries) {
+        try {
+          const r = await fetch(`http://localhost:9090/api/v1/query?query=${encodeURIComponent(q)}`, { signal: AbortSignal.timeout(3000) });
+          const d = await r.json();
+          if (d.status === 'success' && d.data.result.length > 0) {
+            for (const res of d.data.result) {
+              const inst = res.metric.instance || res.metric.job || '–';
+              const val = parseFloat(res.value[1]).toFixed(2);
+              html += `<tr style="border-bottom:1px solid var(--border)"><td style="padding:5px 8px">${label}</td><td style="padding:5px 8px;color:var(--muted)">${escHtml(inst)}</td><td style="padding:5px 8px;text-align:right;font-family:monospace;color:var(--accent)">${val}</td></tr>`;
+            }
+          }
+        } catch (_) { /* Prometheus also unreachable */ }
+      }
+      html += '</table>';
+      el.innerHTML = d => html;
+      el.innerHTML = html;
+    }
+
+    // ── Enter key support ─────────────────────────────────────────────────────
+    document.getElementById('ssh-cmd').addEventListener('keydown', e => {
+      if (e.key === 'Enter') runSSH();
+    });
+    document.getElementById('reg-port').addEventListener('keydown', e => {
+      if (e.key === 'Enter') registerNode();
+    });
+
+    // ── Utilities ─────────────────────────────────────────────────────────────
+    function escHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+  </script>
+</body>
+
+</html>
