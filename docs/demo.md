@@ -16,10 +16,10 @@ Output shows PIDs and access URLs.
 
 Open in your browser:
 ```
-file:///home/joyboy/fleet-management-system/dashboard/index.html
+http://localhost:8000/
 ```
 
-The dashboard shows all 5 nodes with live UP/DOWN status, auto-refreshing every 5s.
+The dashboard shows all nodes with live UP/DOWN status, auto-refreshing every 5s.
 
 ---
 
@@ -49,7 +49,7 @@ All 5 nodes should appear as **UP**.
 
 ## Step 5: View Metrics in Grafana
 
-Open: http://localhost:3000  (admin / admin)
+Open: http://localhost:3001  (admin / admin)
 
 The **Fleet — Node Overview** dashboard is pre-loaded with panels for:
 - CPU Usage & IO Wait

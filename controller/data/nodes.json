@@ -1,0 +1,22 @@
+[
+    {
+        "ip": "localhost",
+        "name": "node2",
+        "port": 9102
+    },
+    {
+        "ip": "localhost",
+        "name": "node1",
+        "port": 9101
+    },
+    {
+        "ip": "localhost",
+        "name": "node3",
+        "port": 9103
+    },
+    {
+        "ip": "localhost",
+        "name": "node4",
+        "port": 9104
+    }
+]

@@ -4,7 +4,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Centralized fleet management dashboard for monitoring and controlling distributed Linux nodes via Prometheus, Grafana, and SSH." />
   <title>Fleet Management System</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
   <style>
     /* ── Reset & Base ─────────────────────────────────────────────────────── */
     *,
@@ -522,6 +526,80 @@
       }
     }
 
+    /* ── Delete Node Modal ────────────────────────────────────────────────── */
+    #delete-modal-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,.55);
+      z-index: 500;
+      align-items: center;
+      justify-content: center;
+    }
+    #delete-modal-overlay.open {
+      display: flex;
+    }
+    #delete-modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 24px;
+      width: 420px;
+      max-width: 95vw;
+      animation: slideIn .2s ease;
+    }
+    #delete-modal h3 {
+      font-size: 15px;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+    #delete-modal p {
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 16px;
+      line-height: 1.5;
+    }
+    .modal-ssh-section {
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      margin-bottom: 16px;
+    }
+    .modal-ssh-toggle {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      margin-bottom: 0;
+      user-select: none;
+    }
+    .modal-ssh-fields {
+      display: none;
+      margin-top: 12px;
+      gap: 10px;
+      flex-direction: column;
+    }
+    .modal-ssh-fields.open {
+      display: flex;
+    }
+    .modal-actions {
+      display: flex;
+      gap: 10px;
+    }
+    .modal-actions button {
+      flex: 1;
+    }
+    button.btn-danger {
+      background: var(--red);
+      color: #fff;
+    }
+    button.btn-danger:hover {
+      filter: brightness(1.15);
+    }
+
     /* ── Misc ─────────────────────────────────────────────────────────────── */
     .section-badge {
       font-size: 11px;
@@ -791,8 +869,42 @@
 
   <div id="toast-container"></div>
 
+  <!-- ── Delete Node Modal ──────────────────────────────────────────────────── -->
+  <div id="delete-modal-overlay">
+    <div id="delete-modal" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
+      <h3 id="delete-modal-title">Remove Node: <span id="delete-modal-node-name"></span></h3>
+      <p>This will unregister the node from the fleet controller and remove it from Prometheus monitoring.</p>
+
+      <div class="modal-ssh-section">
+        <label class="modal-ssh-toggle">
+          <input type="checkbox" id="modal-ssh-checkbox" style="width:auto">
+          Also stop Docker container on remote server via SSH
+        </label>
+        <div class="modal-ssh-fields" id="modal-ssh-fields">
+          <div class="form-row">
+            <div class="form-group" style="margin-bottom:0">
+              <label for="modal-ssh-user">SSH Username</label>
+              <input type="text" id="modal-ssh-user" placeholder="root">
+            </div>
+            <div class="form-group" style="margin-bottom:0">
+              <label for="modal-ssh-pass">SSH Password</label>
+              <input type="password" id="modal-ssh-pass" placeholder="••••••••">
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button class="btn-secondary" onclick="closeDeleteModal()">Cancel</button>
+        <button class="btn-danger" onclick="confirmDeleteNode()">Remove Node</button>
+      </div>
+    </div>
+  </div>
+
   <script>
-    const CONTROLLER = 'http://localhost:8000';
+    // Use relative URL — the dashboard is served by the controller itself at :8000
+    // so fetch('/nodes') resolves correctly regardless of port changes.
+    const CONTROLLER = '';
     let countdown = 5;
     let countdownTimer;
 
@@ -982,24 +1094,43 @@
       }
     }
 
-    // ── Remove Node ────────────────────────────────────────────────────────────
-    async function removeNode(name) {
-      if (!confirm(`Are you sure you want to remove node "${name}"? This stops monitoring for it.`)) {
-        return;
-      }
+    // ── Remove Node (inline modal) ─────────────────────────────────────────
+    let _pendingDeleteName = null;
+
+    function removeNode(name) {
+      _pendingDeleteName = name;
+      document.getElementById('delete-modal-node-name').textContent = name;
+      document.getElementById('modal-ssh-user').value = '';
+      document.getElementById('modal-ssh-pass').value = '';
+      document.getElementById('modal-ssh-fields').classList.remove('open');
+      document.getElementById('modal-ssh-checkbox').checked = false;
+      document.getElementById('delete-modal-overlay').classList.add('open');
+    }
+
+    function closeDeleteModal() {
+      _pendingDeleteName = null;
+      document.getElementById('delete-modal-overlay').classList.remove('open');
+    }
+
+    document.getElementById('modal-ssh-checkbox').addEventListener('change', function() {
+      document.getElementById('modal-ssh-fields').classList.toggle('open', this.checked);
+    });
+
+    document.getElementById('delete-modal-overlay').addEventListener('click', function(e) {
+      if (e.target === this) closeDeleteModal();
+    });
+
+    async function confirmDeleteNode() {
+      const name = _pendingDeleteName;
+      if (!name) return;
+      closeDeleteModal();
 
       const payload = {};
-      const wantDockerCleanup = confirm(`Do you also want to stop and remove the Docker container for "${name}" on the remote server?\n\nClick OK to enter SSH credentials, or Cancel to only remove it from the dashboard.`);
-      if (wantDockerCleanup) {
-        const user = prompt("Enter SSH Username (e.g. root):");
-        if (user) {
-          const pass = prompt("Enter SSH Password:");
-          payload.ssh_user = user;
-          payload.ssh_password = pass || "";
-        } else {
-          // If they wanted docker cleanup but cancelled the user prompt, abort the entire deletion
-          return;
-        }
+      const wantCleanup = document.getElementById('modal-ssh-checkbox').checked;
+      if (wantCleanup) {
+        const u = document.getElementById('modal-ssh-user').value.trim();
+        const p = document.getElementById('modal-ssh-pass').value;
+        if (u) { payload.ssh_user = u; payload.ssh_password = p; }
       }
 
       try {
@@ -1017,13 +1148,11 @@
 
         const resData = await res.json().catch(() => ({}));
         if (resData.ssh_cleanup) {
-          toast(`Node ${name} removed & container stopped! Check SSH Output in command tab if needed.`);
-          console.log("SSH Cleanup Output:", resData.ssh_output);
+          toast(`Node ${name} removed & container stopped!`);
         } else {
-          toast(`Node ${name} removed from dashboard`);
+          toast(`Node ${name} removed from fleet`);
         }
 
-        // Immediate refresh to make the node disappear via API changes
         clearInterval(countdownTimer);
         await fetchNodes();
         startCountdown();
@@ -1112,7 +1241,6 @@
         } catch (_) { /* Prometheus also unreachable */ }
       }
       html += '</table>';
-      el.innerHTML = d => html;
       el.innerHTML = html;
     }
 

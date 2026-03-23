@@ -1,3 +1,22 @@
-data/
+# ── Build artifacts ──────────────────────────────────────────────────────────
 controller/controller
+controller/build/
+
+# ── C++ dependency & object files ────────────────────────────────────────────
+*.o
+*.d
+
+# ── Prometheus TSDB data ─────────────────────────────────────────────────────
+monitoring/data/
+
+# ── Grafana local data ───────────────────────────────────────────────────────
+monitoring/grafana/data/
+
+# ── Log files ────────────────────────────────────────────────────────────────
 *.log
+
+# ── OS / editor noise ────────────────────────────────────────────────────────
+.DS_Store
+*.swp
+*.swo
+*~

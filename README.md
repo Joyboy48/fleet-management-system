@@ -40,10 +40,12 @@ collecting and visualizing system metrics using Prometheus and Grafana.
 
 | Service | URL | Credentials |
 |---|---|---|
-| Web Dashboard | `file:///path/to/dashboard/index.html` | — |
+| Web Dashboard | http://localhost:8000/ | — |
 | Fleet Controller API | http://localhost:8000 | — |
 | Prometheus | http://localhost:9090 | — |
-| Grafana | http://localhost:3000 | admin / admin |
+| Grafana | http://localhost:3001 | admin / admin |
+
+> **Tip:** Set the `FLEET_API_KEY` environment variable before starting the controller to enable shared-secret API authentication (`X-API-Key` request header).
 
 ---
 
@@ -77,6 +79,12 @@ Execute a remote command via SSH.
   "command": "df -h",
   "ssh_port": 22
 }
+```
+
+### `DELETE /nodes/:name`
+Remove a registered node. Optionally stops its Docker container via SSH.
+```json
+{ "ssh_user": "root", "ssh_password": "secret", "ssh_port": 22 }
 ```
 
 ---
