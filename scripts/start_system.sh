@@ -37,9 +37,17 @@ sleep 1
 echo ""
 echo "[STEP 2] Starting Docker node-exporter containers..."
 
+NODES_DB="$PROJECT_ROOT/controller/data/nodes.db"
 NODES_JSON="$PROJECT_ROOT/controller/data/nodes.json"
-if [ -f "$NODES_JSON" ] && command -v python3 &>/dev/null; then
-    # Parse nodes.json with Python to get name:port pairs
+NODE_PAIRS=""
+
+# Priority 1: Read from SQLite DB (source of truth after migration)
+if [ -f "$NODES_DB" ] && command -v sqlite3 &>/dev/null; then
+    NODE_PAIRS=$(sqlite3 "$NODES_DB" "SELECT name || ':' || port FROM nodes;" 2>/dev/null) || NODE_PAIRS=""
+fi
+
+# Priority 2: Fall back to nodes.json
+if [ -z "$NODE_PAIRS" ] && [ -f "$NODES_JSON" ] && command -v python3 &>/dev/null; then
     NODE_PAIRS=$(python3 -c "
 import json, sys
 try:
@@ -51,17 +59,25 @@ except Exception as e:
 " 2>/dev/null) || NODE_PAIRS=""
 fi
 
+# Priority 3: Hard-coded defaults (fresh install)
 if [ -z "$NODE_PAIRS" ]; then
-    # Fallback: default 5 nodes
-    NODE_PAIRS="node1:9101\nnode2:9102\nnode3:9103\nnode4:9104\nnode5:9105"
+    NODE_PAIRS="node1:9101
+node2:9102
+node3:9103
+node4:9104
+node5:9105"
 fi
 
-echo -e "$NODE_PAIRS" | while IFS=: read -r node_name node_port; do
-    docker start "$node_name" 2>/dev/null \
-        || docker run -d -p "${node_port}:9100" --name "$node_name" \
-               quay.io/prometheus/node-exporter:v1.8.2
-    echo "  $node_name → localhost:${node_port}"
-done
+while IFS=: read -r node_name node_port; do
+    if docker start "$node_name" 2>/dev/null; then
+        echo "  $node_name → localhost:${node_port} (restarted)"
+    elif docker run -d -p "${node_port}:9100" --name "$node_name" \
+            quay.io/prometheus/node-exporter:v1.8.2 2>/tmp/docker_err.txt; then
+        echo "  $node_name → localhost:${node_port} (created)"
+    else
+        echo "  [ERROR] Failed to start $node_name on port ${node_port}: $(cat /tmp/docker_err.txt)"
+    fi
+done < <(echo -e "$NODE_PAIRS")
 sleep 2
 
 # ── Start Prometheus ─────────────────────────────────────────────────────────
@@ -78,6 +94,22 @@ PROM_PID=$!
 echo "  Prometheus PID: $PROM_PID"
 cd "$PROJECT_ROOT"
 sleep 2
+
+# ── Start Alertmanager ────────────────────────────────────────────────────────
+echo ""
+echo "[STEP 3b] Starting Alertmanager (port 9093)..."
+AM_PATH="$(ls "$HOME"/alertmanager-*.linux-amd64/alertmanager 2>/dev/null | head -1)"
+if [ -n "$AM_PATH" ]; then
+    "$AM_PATH" \
+        --config.file="$PROJECT_ROOT/monitoring/alertmanager.yml" \
+        --storage.path="$PROJECT_ROOT/monitoring/data/alertmanager" \
+        --web.listen-address="0.0.0.0:9093" \
+        --log.level=warn &>/tmp/alertmanager.log &
+    AM_PID=$!
+    echo "  Alertmanager PID: $AM_PID"
+else
+    echo "  [WARN] Alertmanager binary not found. Run ./scripts/setup.sh to install."
+fi
 
 # ── Start Grafana ─────────────────────────────────────────────────────────────
 echo ""
@@ -124,7 +156,27 @@ CTRL_PID=$!
 echo "  Controller PID: $CTRL_PID"
 cd "$PROJECT_ROOT"
 
-sleep 1
+sleep 2
+
+# ── Auto-register nodes into SQLite DB via the API ───────────────────────────
+# The controller's SQLite DB may be empty on first boot (or after migrating
+# from nodes.json). We register each node via POST /register, which returns
+# 409-conflict if the node is already in the DB — safe to run every startup.
+echo ""
+echo "[STEP 7] Registering nodes into the fleet controller..."
+while IFS=: read -r node_name node_port; do
+    RESPONSE=$(curl -s -o /tmp/reg_out.txt -w "%{http_code}" \
+        -X POST -H "Content-Type: application/json" \
+        -d "{\"name\":\"${node_name}\",\"ip\":\"localhost\",\"port\":${node_port}}" \
+        http://localhost:8000/register 2>/dev/null)
+    if [ "$RESPONSE" = "200" ]; then
+        echo "  Registered: $node_name (port $node_port)"
+    elif [ "$RESPONSE" = "409" ]; then
+        echo "  Already registered: $node_name (port $node_port)"
+    else
+        echo "  [WARN] Failed to register $node_name — HTTP $RESPONSE"
+    fi
+done < <(echo -e "$NODE_PAIRS")
 
 # ── Summary ───────────────────────────────────────────────────────────────────
 echo ""
@@ -133,8 +185,10 @@ echo "  System started successfully!"
 echo "============================================"
 echo ""
 echo "  Fleet Controller API  →  http://localhost:8000/nodes"
+echo "  Fleet Metrics         →  http://localhost:8000/metrics"
 echo "  Web Dashboard         →  http://localhost:8000/"
 echo "  Prometheus            →  http://localhost:9090"
+echo "  Alertmanager          →  http://localhost:9093"
 echo "  Grafana               →  http://localhost:3001  (admin/admin)"
 echo ""
 echo "  Open the dashboard:  xdg-open http://localhost:8000/"

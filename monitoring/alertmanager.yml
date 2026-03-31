@@ -1,0 +1,40 @@
+global:
+  resolve_timeout: 5m
+  # smtp_smarthost, slack_api_url, etc. can be configured here for real alerts
+
+route:
+  # Default receiver catches everything
+  receiver: "fleet-log"
+  group_by: ["alertname", "instance"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 1h
+
+  routes:
+    # Critical alerts are routed to a separate (potentially pager) receiver
+    - match:
+        severity: critical
+      receiver: "fleet-log-critical"
+      repeat_interval: 15m
+
+receivers:
+  # ── Default: log alerts to a file ─────────────────────────────────────────
+  # This webhook_config posts to a local listener — self-contained for demo.
+  # Replace the URL with your Slack/PagerDuty/email config for production.
+  - name: "fleet-log"
+    webhook_configs:
+      - url: "http://localhost:8000/alert-webhook"
+        send_resolved: true
+
+  - name: "fleet-log-critical"
+    webhook_configs:
+      - url: "http://localhost:8000/alert-webhook"
+        send_resolved: true
+
+inhibit_rules:
+  # Suppress warnings on a node that is already down (critical)
+  - source_match:
+      severity: "critical"
+    target_match:
+      severity: "warning"
+    equal: ["instance"]

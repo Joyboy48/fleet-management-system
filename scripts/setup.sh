@@ -13,6 +13,7 @@ sudo apt install -y \
     docker.io \
     libssh-dev \
     nlohmann-json3-dev \
+    libsqlite3-dev \
     g++ \
     make \
     python3
@@ -48,6 +49,23 @@ if ! command -v prometheus &>/dev/null && ! ls "$HOME"/prometheus-*.linux-amd64/
     echo "  Binary: $HOME/$PROM_ARCHIVE/prometheus"
 else
     echo "  Prometheus already available."
+fi
+
+# ── Alertmanager ──────────────────────────────────────────────────────────────
+echo ""
+echo "[STEP 4] Installing Alertmanager..."
+if ! ls "$HOME"/alertmanager-*.linux-amd64/alertmanager &>/dev/null 2>&1; then
+    AM_VERSION="0.27.0"
+    AM_ARCHIVE="alertmanager-${AM_VERSION}.linux-amd64"
+    AM_URL="https://github.com/prometheus/alertmanager/releases/download/v${AM_VERSION}/${AM_ARCHIVE}.tar.gz"
+
+    echo "  Downloading Alertmanager v${AM_VERSION}..."
+    wget -q --show-progress -O /tmp/alertmanager.tar.gz "$AM_URL"
+    tar -xzf /tmp/alertmanager.tar.gz -C "$HOME"
+    rm /tmp/alertmanager.tar.gz
+    echo "  Alertmanager extracted to: $HOME/$AM_ARCHIVE"
+else
+    echo "  Alertmanager already available."
 fi
 
 # ── Docker group ─────────────────────────────────────────────────────────────

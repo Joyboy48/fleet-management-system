@@ -30,5 +30,29 @@
         "targets": [
             "localhost:9104"
         ]
+    },
+    {
+        "labels": {
+            "job": "node_exporter"
+        },
+        "targets": [
+            "localhost:9105"
+        ]
+    },
+    {
+        "labels": {
+            "job": "node_exporter"
+        },
+        "targets": [
+            "localhost:9106"
+        ]
+    },
+    {
+        "labels": {
+            "job": "node_exporter"
+        },
+        "targets": [
+            "localhost:9107"
+        ]
     }
 ]

@@ -20,3 +20,10 @@ monitoring/grafana/data/
 *.swp
 *.swo
 *~
+
+# ── Interview prep files (personal, not for repo) ────────────────────────────
+interview_prep.md
+interview_features_explanation.md
+
+# ── Docs / project reports (local only) ──────────────────────────────────────
+docs/

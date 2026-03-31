@@ -2,7 +2,19 @@ global:
   scrape_interval:     15s
   evaluation_interval: 15s
 
+# Load alerting rules
+rule_files:
+  - "alerts.yml"
+
+# Alertmanager integration
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - "localhost:9093"
+
 scrape_configs:
+  # ── Node Exporters (Dockerized Linux nodes) ──────────────────────────────────
   - job_name: "node_exporter"
     file_sd_configs:
       # NOTE: This path is relative to the Prometheus working directory.
@@ -12,3 +24,10 @@ scrape_configs:
       - files:
           - "targets.json"
         refresh_interval: 10s
+
+  # ── Fleet Controller (self-metrics) ──────────────────────────────────────────
+  - job_name: "fleet_controller"
+    static_configs:
+      - targets: ["localhost:8000"]
+    metrics_path: "/metrics"
+    scrape_interval: 15s

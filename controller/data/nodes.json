@@ -1,13 +1,13 @@
 [
     {
         "ip": "localhost",
-        "name": "node2",
-        "port": 9102
+        "name": "node1",
+        "port": 9101
     },
     {
         "ip": "localhost",
-        "name": "node1",
-        "port": 9101
+        "name": "node2",
+        "port": 9102
     },
     {
         "ip": "localhost",
@@ -18,5 +18,10 @@
         "ip": "localhost",
         "name": "node4",
         "port": 9104
+    },
+    {
+        "ip": "localhost",
+        "name": "node5",
+        "port": 9105
     }
 ]

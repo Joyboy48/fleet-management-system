@@ -1,6 +1,9 @@
 #include "httplib.h"
 #include "ssh_executor.h"
 #include "health_checker.h"
+#include "sqlite_db.h"
+#include "audit_logger.h"
+#include "metrics.h"
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -27,6 +30,13 @@ std::mutex nodes_mutex;
 // project root so there are no hardcoded /home/joyboy/... paths.
 std::string targets_file;
 std::string nodes_file;
+std::string audit_log_file;
+
+// Global audit logger (initialized in main after path resolution)
+static AuditLogger* g_audit = nullptr;
+
+// Global metrics registry
+static MetricsRegistry* g_metrics = nullptr;
 
 // Simple shared-secret API key — set via environment variable FLEET_API_KEY.
 // If unset, auth is disabled (local dev convenience).
@@ -35,8 +45,6 @@ static std::string api_key;
 // Graceful shutdown flag
 static std::atomic<bool> shutdown_requested{false};
 static httplib::Server* g_server_ptr = nullptr;
-
-// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -57,58 +65,7 @@ static bool is_valid_node_name(const std::string& name) {
     return std::regex_match(name, pattern);
 }
 
-// Load nodes from the JSON file on disk into the global vector.
-static void load_nodes_from_file() {
-    std::ifstream f(nodes_file);
-    if (!f.is_open()) {
-        std::cerr << "[WARN] Cannot open nodes file: " << nodes_file
-                  << " — using empty node list\n";
-        return;
-    }
-    try {
-        json data = json::parse(f);
-        std::lock_guard<std::mutex> lock(nodes_mutex);
-        nodes.clear();
-        for (auto& n : data) {
-            nodes.push_back({
-                n.value("name", ""),
-                n.value("ip",   ""),
-                n.value("port", 0),
-                "UNKNOWN",
-                "UNKNOWN"
-            });
-        }
-        std::cout << "[INFO] Loaded " << nodes.size()
-                  << " node(s) from " << nodes_file << "\n";
-    } catch (const std::exception& e) {
-        std::cerr << "[ERROR] Failed to parse " << nodes_file << ": " << e.what() << "\n";
-    }
-}
-
-// Persist the current nodes vector back to nodes.json using atomic write
-// (write to temp file then rename) to avoid corruption on crash mid-write.
-// Caller MUST hold nodes_mutex.
-static void save_nodes_to_file_locked() {
-    json data = json::array();
-    for (auto& node : nodes) {
-        data.push_back({
-            {"name", node.name},
-            {"ip",   node.ip},
-            {"port", node.port}
-        });
-    }
-    std::string tmp = nodes_file + ".tmp";
-    {
-        std::ofstream f(tmp);
-        if (!f.is_open()) {
-            std::cerr << "[ERROR] Cannot write temp nodes file: " << tmp << "\n";
-            return;
-        }
-        f << data.dump(4);
-    }
-    // Atomic rename — no partial-write corruption
-    fs::rename(tmp, nodes_file);
-}
+// SQLite integration replaced load_nodes_from_file() and save_nodes_to_file_locked()
 
 // Add a target to Prometheus targets.json (deduplicates by ip:port).
 static bool add_prometheus_target(const std::string& ip, int port) {
@@ -237,12 +194,14 @@ int main() {
 
     // Resolve paths relative to this binary (located in controller/)
     // Project structure: controller/ is one level below project root.
-    targets_file = resolve_path("../monitoring/targets.json");
-    nodes_file   = resolve_path("../controller/data/nodes.json");
+    targets_file   = resolve_path("../monitoring/targets.json");
+    nodes_file     = resolve_path("../controller/data/nodes.db");
+    audit_log_file = resolve_path("../controller/data/audit.log");
 
-    // Fallback: if the binary is run from controller/ directly
-    if (!fs::exists(nodes_file)) {
-        nodes_file = resolve_path("data/nodes.json");
+    // Fallback: if the parent directory does not exist, we are likely running locally in controller/
+    if (!fs::exists(fs::path(nodes_file).parent_path())) {
+        nodes_file     = resolve_path("data/nodes.db");
+        audit_log_file = resolve_path("data/audit.log");
     }
 
     // Ensure the parent directory for nodes.json exists (first-run safety)
@@ -265,8 +224,24 @@ int main() {
     }
     std::cout << "[INFO] dashboard_dir: " << dashboard_dir << "\n";
 
-    // Load initial node list from file
-    load_nodes_from_file();
+    // Initialize Audit Logger
+    AuditLogger audit_logger(audit_log_file);
+    g_audit = &audit_logger;
+    std::cout << "[INFO] audit_log    : " << audit_log_file << "\n";
+
+    // Initialize Metrics Registry
+    MetricsRegistry metrics;
+    g_metrics = &metrics;
+
+    // Initialize SQLite DB and load nodes
+    if (!db_init(nodes_file)) {
+        std::cerr << "[FATAL] Failed to initialize SQLite database. Exiting.\n";
+        return 1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(nodes_mutex);
+        nodes = db_load_nodes();
+    }
 
     // Start background health monitor thread
     std::thread monitor(start_health_monitor, std::ref(nodes), std::ref(nodes_mutex));
@@ -281,6 +256,7 @@ int main() {
     server.Post("/register", [](const httplib::Request& req, httplib::Response& res) {
         res.set_header("Access-Control-Allow-Origin", "http://localhost:8000");
         if (!check_auth(req, res)) return;
+        if (g_metrics) g_metrics->increment_http_requests();
         try {
             auto body = json::parse(req.body);
 
@@ -350,9 +326,35 @@ int main() {
                     }
                 }
 
-                // Add to in-memory registry and persist atomically (single lock held)
-                nodes.push_back({name, ip, port, "UNKNOWN", "UNKNOWN"});
-                save_nodes_to_file_locked();
+                // Persist to DB first, then add to in-memory registry.
+                // db_insert_node may return false for two reasons:
+                //   1. UNIQUE constraint — node already in DB but NOT in memory
+                //      (e.g. controller restarted after a registration in a previous
+                //       session). Recovery: load from DB into memory.
+                //   2. A real DB error — return 500.
+                Node new_node {name, ip, port, "UNKNOWN", "UNKNOWN"};
+                if (!db_insert_node(new_node)) {
+                    // Check if it's already in the DB (constraint violation / desync)
+                    auto db_nodes = db_load_nodes();
+                    bool found_in_db = false;
+                    for (auto& dn : db_nodes) {
+                        if (dn.name == name) {
+                            // Recover: add to in-memory list so future calls work
+                            nodes.push_back({dn.name, dn.ip, dn.port, "UNKNOWN", "UNKNOWN"});
+                            found_in_db = true;
+                            std::cout << "[INFO] Recovered node '" << name
+                                      << "' from DB into memory (desync fix)\n";
+                            break;
+                        }
+                    }
+                    if (!found_in_db) {
+                        res.status = 500;
+                        res.set_content(R"({"error":"database insert failed"})", "application/json");
+                        return;
+                    }
+                } else {
+                    nodes.push_back(new_node);
+                }
             }
 
             // Update Prometheus targets.json (outside lock — file I/O only)
@@ -405,7 +407,9 @@ int main() {
     server.Get("/nodes", [](const httplib::Request& req, httplib::Response& res) {
         res.set_header("Access-Control-Allow-Origin", "http://localhost:8000");
         if (!check_auth(req, res)) return;
+        if (g_metrics) g_metrics->increment_http_requests();
         json response = json::array();
+        int total = 0, up = 0;
         {
             std::lock_guard<std::mutex> lock(nodes_mutex);
             for (auto& node : nodes) {
@@ -415,8 +419,11 @@ int main() {
                     {"port",   node.port},
                     {"status", node.status}
                 });
+                ++total;
+                if (node.status == "UP") ++up;
             }
         }
+        if (g_metrics) g_metrics->set_nodes(total, up);
         res.set_content(response.dump(4), "application/json");
     });
 
@@ -426,6 +433,7 @@ int main() {
     server.Post("/command", [](const httplib::Request& req, httplib::Response& res) {
         res.set_header("Access-Control-Allow-Origin", "http://localhost:8000");
         if (!check_auth(req, res)) return;
+        if (g_metrics) g_metrics->increment_http_requests();
         try {
             auto body = json::parse(req.body);
 
@@ -435,6 +443,8 @@ int main() {
             std::string command = body.value("command",  "");
             int ssh_port        = body.value("ssh_port", 22);
 
+            std::string key_path = body.value("private_key_path", "");
+
             if (host.empty() || user.empty() || command.empty()) {
                 res.status = 400;
                 res.set_content(R"({"error":"host, user, and command are required"})",
@@ -442,7 +452,15 @@ int main() {
                 return;
             }
 
-            std::string output = run_ssh_command(host, user, password, command, ssh_port);
+            std::string output = run_ssh_command(host, user, password, command, ssh_port, key_path);
+
+            if (g_metrics) g_metrics->increment_ssh_commands();
+
+            // Audit log
+            if (g_audit) {
+                auto caller = req.get_header_value("X-API-Key");
+                g_audit->log_command(caller.empty() ? "anonymous" : caller, host, command, output);
+            }
 
             json resp = {{"host", host}, {"command", command}, {"output", output}};
             res.set_content(resp.dump(), "application/json");
@@ -461,6 +479,7 @@ int main() {
     server.Delete(R"(/nodes/([^/]+))", [](const httplib::Request& req, httplib::Response& res) {
         res.set_header("Access-Control-Allow-Origin", "http://localhost:8000");
         if (!check_auth(req, res)) return;
+        if (g_metrics) g_metrics->increment_http_requests();
         std::string name = req.matches[1];
 
         if (name.empty()) {
@@ -496,13 +515,15 @@ int main() {
                 if (it->name == name) {
                     ip   = it->ip;
                     port = it->port;
+                    if (!db_delete_node(name)) {
+                        res.status = 500;
+                        res.set_content(R"({"error":"database delete failed"})", "application/json");
+                        return;
+                    }
                     nodes.erase(it);
                     found = true;
                     break;
                 }
-            }
-            if (found) {
-                save_nodes_to_file_locked();
             }
         }
 
@@ -541,6 +562,30 @@ int main() {
     });
 
     // ------------------------------------------------------------------
+    // GET /metrics — Prometheus text format for controller self-monitoring
+    // ------------------------------------------------------------------
+    server.Get("/metrics", [](const httplib::Request&, httplib::Response& res) {
+        if (!g_metrics) {
+            res.status = 503;
+            return;
+        }
+        res.set_content(g_metrics->render(), "text/plain; version=0.0.4; charset=utf-8");
+    });
+
+    // ------------------------------------------------------------------
+    // GET /audit — return last 50 audit log entries
+    // ------------------------------------------------------------------
+    server.Get("/audit", [](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "http://localhost:8000");
+        if (!check_auth(req, res)) return;
+        if (!g_audit) {
+            res.set_content("[]", "application/json");
+            return;
+        }
+        res.set_content(g_audit->get_entries(50), "application/json");
+    });
+
+    // ------------------------------------------------------------------
     // GET /health — controller self-check
     // ------------------------------------------------------------------
     server.Get("/health", [](const httplib::Request&, httplib::Response& res) {
@@ -561,6 +606,8 @@ int main() {
     std::cout << "[INFO] Endpoints:\n"
               << "        GET    /health\n"
               << "        GET    /nodes\n"
+              << "        GET    /metrics\n"
+              << "        GET    /audit\n"
               << "        POST   /register\n"
               << "        POST   /command\n"
               << "        DELETE /nodes/:name\n";

@@ -1,0 +1,40 @@
+groups:
+  - name: fleet_alerts
+    interval: 30s
+    rules:
+
+      # ── Node Exporter Unreachable ────────────────────────────────────────────
+      - alert: NodeDown
+        expr: up{job="node_exporter"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Node Exporter DOWN: {{ $labels.instance }}"
+          description: >
+            The node exporter at {{ $labels.instance }} has been unreachable
+            for more than 1 minute. The node may have crashed or lost network.
+
+      # ── High CPU Usage ───────────────────────────────────────────────────────
+      - alert: HighCpuUsage
+        expr: >
+          100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100) > 85
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CPU on {{ $labels.instance }}"
+          description: >
+            CPU usage on {{ $labels.instance }} has been above 85% for 2 minutes.
+
+      # ── Fleet Controller Unreachable ─────────────────────────────────────────
+      - alert: FleetControllerDown
+        expr: up{job="fleet_controller"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Fleet Controller is DOWN"
+          description: >
+            The fleet controller API has been unreachable for more than 1 minute.
+            All node management operations are suspended.
