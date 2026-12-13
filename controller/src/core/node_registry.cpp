@@ -61,6 +61,14 @@ std::optional<Node> NodeRegistry::find_by_ip(const std::string& ip) const {
     return std::nullopt;
 }
 
+std::optional<Node> NodeRegistry::find_by_endpoint(const std::string& endpoint) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& n : nodes_) {
+        if (endpoint_of(n) == endpoint) return n;
+    }
+    return std::nullopt;
+}
+
 std::vector<Node> NodeRegistry::snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return nodes_;

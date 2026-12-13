@@ -59,6 +59,8 @@ bool load_config_from_env(Config& cfg, std::string& error) {
         return false;
     }
 
+    cfg.runbooks_path = env_or("FLEET_RUNBOOKS", "");
+
     std::string timeout = env_or("FLEET_SSH_TIMEOUT", "");
     if (!timeout.empty() && !parse_int(timeout, 1, 3600, cfg.ssh_timeout_sec)) {
         error = "FLEET_SSH_TIMEOUT must be an integer number of seconds in 1-3600";

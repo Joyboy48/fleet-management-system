@@ -1,0 +1,40 @@
+{
+  "global_max_per_hour": 20,
+  "defaults": {
+    "mode": "approve",
+    "timeout_seconds": 60,
+    "cooldown_seconds": 120,
+    "max_attempts_per_hour": 3
+  },
+  "runbooks": [
+    {
+      "name": "restart-exporter",
+      "alert": "NodeDown",
+      "description": "The node stopped answering. Start its exporter container again on the controller host (demo nodes are local Docker containers).",
+      "mode": "auto",
+      "executor": "local",
+      "argv": ["docker", "start", "{{node}}"],
+      "timeout_seconds": 30,
+      "cooldown_seconds": 60
+    },
+    {
+      "name": "clean-disk",
+      "alert": "DiskAlmostFull",
+      "description": "Free space: vacuum the journal and delete temp files older than 2 days. Needs approval because it deletes data.",
+      "mode": "approve",
+      "executor": "ssh",
+      "ssh_user": "fleet",
+      "command": "sudo -n journalctl --vacuum-size=200M && sudo -n find /tmp /var/tmp -xdev -type f -mtime +2 -delete && df -h /",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "cpu-diagnostics",
+      "alert": "HighCpuUsage",
+      "description": "Capture the top CPU consumers for whoever investigates. Dry-run until you trust it.",
+      "mode": "dry-run",
+      "executor": "ssh",
+      "ssh_user": "fleet",
+      "command": "ps -eo pid,user,%cpu,%mem,etime,comm --sort=-%cpu | head -n 15"
+    }
+  ]
+}

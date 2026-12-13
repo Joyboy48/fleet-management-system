@@ -24,6 +24,21 @@ if [ -z "$PROMETHEUS_PATH" ]; then
 fi
 echo "[INFO] Using Prometheus: $PROMETHEUS_PATH"
 
+# ── API key ──────────────────────────────────────────────────────────────────
+# The controller refuses to start without one, and Alertmanager reads it from
+# this file to call the self-healing webhook, so it must exist before either
+# starts. Use FLEET_API_KEY if set, otherwise reuse (or create) a random key.
+API_KEY_FILE="$PROJECT_ROOT/controller/data/.api_key"
+mkdir -p "$(dirname "$API_KEY_FILE")"
+if [ -n "$FLEET_API_KEY" ]; then
+    ( umask 077; printf '%s' "$FLEET_API_KEY" > "$API_KEY_FILE" )
+elif [ ! -s "$API_KEY_FILE" ]; then
+    ( umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$API_KEY_FILE" )
+    echo "[INFO] Generated a new API key in controller/data/.api_key"
+fi
+FLEET_API_KEY="$(cat "$API_KEY_FILE")"
+export FLEET_API_KEY
+
 # ── Stop any leftover processes ──────────────────────────────────────────────
 echo ""
 echo "[STEP 1] Stopping previous instances..."
@@ -151,18 +166,6 @@ echo "  Build successful."
 
 echo ""
 echo "[STEP 6] Starting Fleet Controller..."
-# The controller refuses to start without an API key. Use FLEET_API_KEY if set,
-# otherwise reuse (or create) a random key stored with owner-only permissions.
-API_KEY_FILE="$PROJECT_ROOT/controller/data/.api_key"
-if [ -z "$FLEET_API_KEY" ]; then
-    if [ ! -s "$API_KEY_FILE" ]; then
-        mkdir -p "$(dirname "$API_KEY_FILE")"
-        ( umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$API_KEY_FILE" )
-        echo "  Generated a new API key in controller/data/.api_key"
-    fi
-    FLEET_API_KEY="$(cat "$API_KEY_FILE")"
-fi
-export FLEET_API_KEY
 # Local demo nodes have no pre-recorded host keys; trust on first use.
 export FLEET_SSH_HOST_KEY_POLICY="${FLEET_SSH_HOST_KEY_POLICY:-accept-new}"
 ./controller &
@@ -208,5 +211,6 @@ echo "  Grafana               →  http://localhost:3001  (admin/admin)"
 echo ""
 echo "  Open the dashboard:  xdg-open http://localhost:8000/"
 echo ""
-echo "  Tip: Set FLEET_API_KEY env var to enable API authentication."
+echo "  Self-healing runbooks: controller/config/runbooks.json"
+echo "  Try it:  docker stop node2   (watch the dashboard bring it back)"
 echo ""

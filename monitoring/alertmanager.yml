@@ -3,38 +3,39 @@ global:
   # smtp_smarthost, slack_api_url, etc. can be configured here for real alerts
 
 route:
-  # Default receiver catches everything
-  receiver: "fleet-log"
+  # Every alert goes to the fleet controller, which matches it to a
+  # self-healing runbook (see controller/config/runbooks.json).
+  receiver: "fleet-controller"
   group_by: ["alertname", "instance"]
-  group_wait: 30s
-  group_interval: 5m
+  group_wait: 10s
+  group_interval: 1m
   repeat_interval: 1h
 
   routes:
-    # Critical alerts are routed to a separate (potentially pager) receiver
-    - match:
-        severity: critical
-      receiver: "fleet-log-critical"
+    # Critical alerts: same receiver, repeated more often
+    - matchers:
+        - severity = "critical"
+      receiver: "fleet-controller"
       repeat_interval: 15m
 
 receivers:
-  # ── Default: log alerts to a file ─────────────────────────────────────────
-  # This webhook_config posts to a local listener — self-contained for demo.
-  # Replace the URL with your Slack/PagerDuty/email config for production.
-  - name: "fleet-log"
+  # The controller's self-healing webhook. It authenticates with the API key
+  # (sent as "Authorization: Bearer <key>"), which start_system.sh writes to
+  # controller/data/.api_key. Relative paths are resolved from this file.
+  # Add Slack/PagerDuty/email receivers here to notify humans as well.
+  - name: "fleet-controller"
     webhook_configs:
-      - url: "http://localhost:8000/alert-webhook"
+      - url: "http://localhost:8000/alerts/webhook"
         send_resolved: true
-
-  - name: "fleet-log-critical"
-    webhook_configs:
-      - url: "http://localhost:8000/alert-webhook"
-        send_resolved: true
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: "../controller/data/.api_key"
 
 inhibit_rules:
   # Suppress warnings on a node that is already down (critical)
-  - source_match:
-      severity: "critical"
-    target_match:
-      severity: "warning"
+  - source_matchers:
+      - severity = "critical"
+    target_matchers:
+      - severity = "warning"
     equal: ["instance"]

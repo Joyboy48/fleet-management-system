@@ -41,6 +41,7 @@ public:
 
     std::optional<Node> find(const std::string& name) const;
     std::optional<Node> find_by_ip(const std::string& ip) const;
+    std::optional<Node> find_by_endpoint(const std::string& endpoint) const;  // "ip:port"
     std::vector<Node>   snapshot() const;
 
     struct Transition {

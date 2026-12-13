@@ -40,12 +40,17 @@ add_library(fleet_core STATIC
   src/core/validation.cpp
   src/core/node_registry.cpp
   src/core/health_monitor.cpp
+  src/core/runbook.cpp
+  src/core/remediation_engine.cpp
   src/infra/node_store.cpp
   src/infra/ssh_executor.cpp
   src/infra/prometheus_targets.cpp
   src/infra/audit_logger.cpp
   src/infra/metrics.cpp
+  src/infra/runbook_loader.cpp
+  src/infra/action_executor.cpp
   src/api/auth_guard.cpp
+  src/api/alert_webhook.cpp
   src/api/routes.cpp
 )
 target_include_directories(fleet_core PUBLIC src)
@@ -80,8 +85,13 @@ if(FLEET_BUILD_TESTS)
     tests/test_audit_logger.cpp
     tests/test_config.cpp
     tests/test_metrics.cpp
+    tests/test_runbook.cpp
+    tests/test_remediation_engine.cpp
+    tests/test_action_executor.cpp
+    tests/test_alert_webhook.cpp
   )
   target_link_libraries(fleet_tests PRIVATE fleet_core SQLite::SQLite3 GTest::gtest_main)
+  target_compile_definitions(fleet_tests PRIVATE FLEET_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   include(GoogleTest)
   # PRE_TEST: list tests when ctest runs (not at build time), so sanitizer
   # wrappers like setarch also apply to discovery.

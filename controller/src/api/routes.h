@@ -8,6 +8,7 @@ class PrometheusTargets;
 class AuditLogger;
 class MetricsRegistry;
 class AuthGuard;
+class RemediationEngine;
 
 // Everything the HTTP handlers need. Owned by main(); must outlive the server.
 struct AppContext {
@@ -17,6 +18,7 @@ struct AppContext {
     AuditLogger&       audit;
     MetricsRegistry&   metrics;
     AuthGuard&         auth;
+    RemediationEngine& remediation;
 };
 
 // Registers the REST API, CORS and security headers on `server`.

@@ -10,10 +10,13 @@
 #include "app/config.h"
 #include "core/health_monitor.h"
 #include "core/node_registry.h"
+#include "core/remediation_engine.h"
+#include "infra/action_executor.h"
 #include "infra/audit_logger.h"
 #include "infra/metrics.h"
 #include "infra/node_store.h"
 #include "infra/prometheus_targets.h"
+#include "infra/runbook_loader.h"
 
 #include "httplib.h"
 
@@ -42,6 +45,7 @@ struct Paths {
     std::string db;
     std::string audit_log;
     std::string dashboard;
+    std::string runbooks;
 };
 
 // Layout: <root>/controller/controller (binary), <root>/monitoring, <root>/dashboard.
@@ -51,6 +55,7 @@ Paths resolve_paths() {
     p.db        = resolve_path("data/nodes.db");
     p.audit_log = resolve_path("data/audit.log");
     p.dashboard = resolve_path("../dashboard");
+    p.runbooks  = resolve_path("config/runbooks.json");
     return p;
 }
 
@@ -113,12 +118,66 @@ int main() {
     MetricsRegistry   metrics;
     AuthGuard         auth(cfg.api_key);
 
+    // ── Self-healing ───────────────────────────────────────────────────────
+    // A missing runbook file disables self-healing; an invalid one is fatal,
+    // so a typo can't silently turn off a fix you're relying on.
+    RunbookSet runbooks;
+    const std::string runbooks_path = cfg.runbooks_path.empty() ? paths.runbooks : cfg.runbooks_path;
+    if (!cfg.runbooks_path.empty() && !fs::exists(runbooks_path)) {
+        // Explicitly configured but missing: most likely a typo. Don't
+        // silently run without the fixes the operator asked for.
+        std::cerr << "[FATAL] FLEET_RUNBOOKS points to a file that does not exist: " << runbooks_path << "\n";
+        return 1;
+    }
+    if (fs::exists(runbooks_path)) {
+        if (!load_runbooks_from_file(runbooks_path, runbooks, error)) {
+            std::cerr << "[FATAL] Runbooks: " << error << "\n";
+            return 1;
+        }
+        std::cout << "[INFO] Self-healing: " << runbooks.runbooks.size() << " runbook(s) from "
+                  << runbooks_path << "\n";
+        for (const auto& rb : runbooks.runbooks) {
+            std::cout << "        " << rb.alert << " -> " << rb.name << " (" << to_string(rb.mode) << ")\n";
+        }
+    } else {
+        std::cout << "[WARN] Self-healing disabled: no runbooks at " << runbooks_path << "\n";
+    }
+
+    ActionExecutor executor(cfg);
+    RemediationEngine remediation(registry, std::move(runbooks),
+                                  [&executor](const Runbook& rb, const Node& n) { return executor.run(rb, n); });
+    // The engine emits each state change and each counted recovery exactly
+    // once, so counters here can't double-count or disagree with /remediations.
+    remediation.on_change([&audit, &metrics](const Remediation& r, RemediationEngine::Change change) {
+        if (change == RemediationEngine::Change::Recovered) {
+            metrics.observe_recovery(*r.recovery_seconds);
+            audit.log_event("self-healing", "", "recovered:" + r.runbook, r.node, "success",
+                            "recovered in " + std::to_string(*r.recovery_seconds) + "s");
+            std::cout << "[HEAL] " << r.id << " " << r.node << " recovered in " << *r.recovery_seconds << "s\n";
+            return;
+        }
+        audit.log_event("self-healing", "", "remediation:" + r.runbook, r.node, to_string(r.state),
+                        r.reason.empty() ? r.action : r.action + " | " + r.reason, r.exit_status);
+        if (is_terminal(r.state)) metrics.record_remediation(r.runbook, to_string(r.state));
+        std::cout << "[HEAL] " << r.id << " " << r.runbook << " on " << r.node << ": " << to_string(r.state) << "\n";
+    });
+    remediation.start();
+
     HealthMonitor monitor(registry, make_http_metrics_probe());
     monitor.on_cycle([&metrics](const NodeRegistry::Counts& c) { metrics.set_nodes(c.total, c.up); });
+    // The health monitor notices a dead node within one cycle (~5s), well
+    // before a Prometheus alert would fire, so it drives NodeDown directly.
+    monitor.on_transition([&remediation](const NodeRegistry::Transition& t) {
+        if (t.to == NodeStatus::Down) {
+            remediation.handle({"NodeDown", t.name, true, "health-monitor", "node stopped answering /metrics"});
+        } else if (t.to == NodeStatus::Up && t.from == NodeStatus::Down) {
+            remediation.handle({"NodeDown", t.name, false, "health-monitor", "node is answering again"});
+        }
+    });
     monitor.start();
 
     httplib::Server server;
-    AppContext ctx{cfg, registry, targets, audit, metrics, auth};
+    AppContext ctx{cfg, registry, targets, audit, metrics, auth, remediation};
     register_routes(server, ctx);
 
     // Static dashboard at "/" (API routes take priority).
@@ -144,6 +203,7 @@ int main() {
     }
     signal_thread.join();
     monitor.stop();
+    remediation.stop();
 
     if (!clean_stop) return 1;
     std::cout << "[INFO] Fleet Controller stopped cleanly.\n";

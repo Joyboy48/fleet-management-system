@@ -20,6 +20,9 @@ struct Config {
     std::string ssh_host_key_policy = "strict";        // FLEET_SSH_HOST_KEY_POLICY: strict | accept-new
     bool        allow_ssh_password  = false;           // FLEET_ALLOW_SSH_PASSWORD=1
     int         ssh_timeout_sec     = 30;              // FLEET_SSH_TIMEOUT
+
+    // --- Self-healing ---
+    std::string runbooks_path;                         // FLEET_RUNBOOKS (default: controller/config/runbooks.json)
 };
 
 // Parses the environment. On invalid configuration, writes the reason to
