@@ -151,6 +151,20 @@ echo "  Build successful."
 
 echo ""
 echo "[STEP 6] Starting Fleet Controller..."
+# The controller refuses to start without an API key. Use FLEET_API_KEY if set,
+# otherwise reuse (or create) a random key stored with owner-only permissions.
+API_KEY_FILE="$PROJECT_ROOT/controller/data/.api_key"
+if [ -z "$FLEET_API_KEY" ]; then
+    if [ ! -s "$API_KEY_FILE" ]; then
+        mkdir -p "$(dirname "$API_KEY_FILE")"
+        ( umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$API_KEY_FILE" )
+        echo "  Generated a new API key in controller/data/.api_key"
+    fi
+    FLEET_API_KEY="$(cat "$API_KEY_FILE")"
+fi
+export FLEET_API_KEY
+# Local demo nodes have no pre-recorded host keys; trust on first use.
+export FLEET_SSH_HOST_KEY_POLICY="${FLEET_SSH_HOST_KEY_POLICY:-accept-new}"
 ./controller &
 CTRL_PID=$!
 echo "  Controller PID: $CTRL_PID"
@@ -166,7 +180,7 @@ echo ""
 echo "[STEP 7] Registering nodes into the fleet controller..."
 while IFS=: read -r node_name node_port; do
     RESPONSE=$(curl -s -o /tmp/reg_out.txt -w "%{http_code}" \
-        -X POST -H "Content-Type: application/json" \
+        -X POST -H "Content-Type: application/json" -H "X-API-Key: ${FLEET_API_KEY}" \
         -d "{\"name\":\"${node_name}\",\"ip\":\"localhost\",\"port\":${node_port}}" \
         http://localhost:8000/register 2>/dev/null)
     if [ "$RESPONSE" = "200" ]; then
@@ -187,6 +201,7 @@ echo ""
 echo "  Fleet Controller API  →  http://localhost:8000/nodes"
 echo "  Fleet Metrics         →  http://localhost:8000/metrics"
 echo "  Web Dashboard         →  http://localhost:8000/"
+echo "  API key               →  stored in controller/data/.api_key (paste it into the dashboard's 🔑 button)"
 echo "  Prometheus            →  http://localhost:9090"
 echo "  Alertmanager          →  http://localhost:9093"
 echo "  Grafana               →  http://localhost:3001  (admin/admin)"

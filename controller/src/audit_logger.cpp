@@ -21,32 +21,38 @@ static std::string utc_now() {
 AuditLogger::AuditLogger(const std::string& log_path)
     : log_path_(log_path) {}
 
-void AuditLogger::log_command(
-    const std::string& api_user,
-    const std::string& host,
-    const std::string& command,
-    const std::string& output)
+void AuditLogger::log_event(
+    const std::string& actor,
+    const std::string& remote_addr,
+    const std::string& action,
+    const std::string& target,
+    const std::string& result,
+    const std::string& details,
+    int exit_status)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    // Truncate output to 512 chars to keep log compact
-    std::string snippet = output.substr(0, 512);
-
     json entry = {
-        {"timestamp", utc_now()},
-        {"user",      api_user},
-        {"host",      host},
-        {"command",   command},
-        {"output",    snippet}
+        {"timestamp",   utc_now()},
+        {"actor",       actor},
+        {"remote_addr", remote_addr},
+        {"action",      action},
+        {"target",      target},
+        {"result",      result},
+        // Truncate to keep the log compact; replace invalid UTF-8 from remote output
+        {"details",     details.substr(0, 512)}
     };
+    if (exit_status >= 0) entry["exit_status"] = exit_status;
 
+    std::string line = entry.dump(-1, ' ', false, json::error_handler_t::replace);
+
+    std::lock_guard<std::mutex> lock(mutex_);
     std::ofstream f(log_path_, std::ios::app);
     if (!f.is_open()) {
         std::cerr << "[AUDIT] Cannot open audit log: " << log_path_ << "\n";
         return;
     }
-    f << entry.dump() << "\n";
-    std::cout << "[AUDIT] Logged command on " << host << " by " << api_user << "\n";
+    f << line << "\n";
+    std::cout << "[AUDIT] " << action << " " << target << " by " << actor
+              << " from " << remote_addr << " -> " << result << "\n";
 }
 
 std::string AuditLogger::get_entries(int limit) const {

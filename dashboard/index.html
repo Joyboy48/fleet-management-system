@@ -668,6 +668,8 @@
       <span id="clock" style="font-family:monospace"></span>
       <span class="pulse" id="live-dot" title="Live"></span>
       <span id="refresh-countdown">Auto-refresh in 5s</span>
+      <button id="api-key-btn" class="btn-secondary" onclick="promptForApiKey()"
+        style="width:auto;padding:6px 12px;font-size:12px" title="Set the controller API key">🔑 API key</button>
     </div>
   </header>
 
@@ -710,8 +712,8 @@
       <div class="card-body">
         <div class="form-row">
           <div class="form-group">
-            <label for="ssh-host">Host / IP</label>
-            <input type="text" id="ssh-host" placeholder="localhost" value="localhost">
+            <label for="ssh-host">Node name or IP (must be registered)</label>
+            <input type="text" id="ssh-host" placeholder="node1" value="node1">
           </div>
           <div class="form-group">
             <label for="ssh-port">SSH Port</label>
@@ -724,8 +726,8 @@
             <input type="text" id="ssh-user" placeholder="root">
           </div>
           <div class="form-group">
-            <label for="ssh-pass">Password</label>
-            <input type="password" id="ssh-pass" placeholder="••••••••">
+            <label for="ssh-pass">Password (only if enabled on controller)</label>
+            <input type="password" id="ssh-pass" placeholder="SSH keys are used by default">
           </div>
         </div>
         <div class="form-group">
@@ -780,8 +782,8 @@
             <input type="text" id="reg-user" placeholder="root (leave blank to skip)">
           </div>
           <div class="form-group">
-            <label for="reg-pass">SSH Password</label>
-            <input type="password" id="reg-pass" placeholder="••••••••">
+            <label for="reg-pass">SSH Password (only if enabled)</label>
+            <input type="password" id="reg-pass" placeholder="SSH keys are used by default">
           </div>
         </div>
 
@@ -887,8 +889,8 @@
               <input type="text" id="modal-ssh-user" placeholder="root">
             </div>
             <div class="form-group" style="margin-bottom:0">
-              <label for="modal-ssh-pass">SSH Password</label>
-              <input type="password" id="modal-ssh-pass" placeholder="••••••••">
+              <label for="modal-ssh-pass">SSH Password (only if enabled)</label>
+              <input type="password" id="modal-ssh-pass" placeholder="SSH keys are used by default">
             </div>
           </div>
         </div>
@@ -907,6 +909,53 @@
     const CONTROLLER = '';
     let countdown = 5;
     let countdownTimer;
+    let lastNodes = [];
+
+    // ── API key handling ──────────────────────────────────────────────────────
+    // Kept in sessionStorage: survives reloads, cleared when the tab closes.
+    const API_KEY_STORAGE = 'fleet_api_key';
+    let keyPromptOpen = false;
+
+    function getApiKey() {
+      return sessionStorage.getItem(API_KEY_STORAGE) || '';
+    }
+
+    function updateApiKeyButton() {
+      const btn = document.getElementById('api-key-btn');
+      btn.textContent = getApiKey() ? '🔑 Key set' : '🔑 API key';
+    }
+
+    function promptForApiKey(reason) {
+      if (keyPromptOpen) return;
+      keyPromptOpen = true;
+      const msg = (reason ? reason + '\n\n' : '') +
+        'Enter the controller API key (FLEET_API_KEY).\n' +
+        'start_system.sh prints it and saves it to controller/data/.api_key';
+      const key = window.prompt(msg, '');
+      keyPromptOpen = false;
+      if (key === null) return;
+      if (key.trim()) sessionStorage.setItem(API_KEY_STORAGE, key.trim());
+      else sessionStorage.removeItem(API_KEY_STORAGE);
+      updateApiKeyButton();
+      fetchNodes();
+    }
+
+    // fetch() wrapper: adds the API key and asks for one on 401.
+    async function apiFetch(path, opts = {}) {
+      const headers = Object.assign({}, opts.headers || {});
+      const key = getApiKey();
+      if (key) headers['X-API-Key'] = key;
+      const res = await fetch(`${CONTROLLER}${path}`, Object.assign({}, opts, { headers }));
+      if (res.status === 401) {
+        sessionStorage.removeItem(API_KEY_STORAGE);
+        updateApiKeyButton();
+        setTimeout(() => promptForApiKey('The controller rejected the request (401).'), 0);
+      } else if (res.status === 429) {
+        toast('Too many failed auth attempts. Wait a minute.', 'error');
+      }
+      return res;
+    }
+    updateApiKeyButton();
 
     // ── Clock ─────────────────────────────────────────────────────────────────
     function updateClock() {
@@ -929,9 +978,14 @@
     async function fetchNodes() {
       const grid = document.getElementById('fleet-grid');
       try {
-        const res = await fetch(`${CONTROLLER}/nodes`, { signal: AbortSignal.timeout(4000) });
+        const res = await apiFetch('/nodes', { signal: AbortSignal.timeout(4000) });
+        if (res.status === 401) {
+          grid.innerHTML = '<span class="loading">🔒 API key required. Click "🔑 API key" in the header.</span>';
+          return;
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const nodes = await res.json();
+        lastNodes = nodes;
 
         if (nodes.length === 0) {
           grid.innerHTML = '<span class="loading">No nodes registered yet.</span>';
@@ -998,31 +1052,37 @@
       const btn = document.getElementById('ssh-btn');
 
       if (!host || !user || !command) {
-        toast('Host, user, and command are required', 'error');
+        toast('Node, user, and command are required', 'error');
         return;
       }
+      // Send a registered node's name as `node`; anything else as `host`
+      const target = lastNodes.some(n => n.name === host) ? { node: host } : { host };
 
       btn.disabled = true;
       btn.textContent = '⏳ Running…';
       out.innerHTML = `<span class="prompt">$ ${escHtml(command)}</span>\n<span class="info">Connecting to ${escHtml(user)}@${escHtml(host)}…</span>`;
 
       try {
-        const res = await fetch(`${CONTROLLER}/command`, {
+        const payload = Object.assign({ ssh_port: port, user, command }, target);
+        if (pass) payload.password = pass;
+        const res = await apiFetch('/command', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ host, ssh_port: port, user, password: pass, command }),
-          signal: AbortSignal.timeout(15000)
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(45000)
         });
 
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
 
         if (!res.ok) {
-          out.innerHTML = `<span class="prompt">$ ${escHtml(command)}</span>\n<span class="error">${escHtml(data.error || 'Request failed')}</span>`;
+          out.innerHTML = `<span class="prompt">$ ${escHtml(command)}</span>\n<span class="error">${escHtml(data.error || `Request failed (HTTP ${res.status})`)}</span>`;
           toast('Command failed', 'error');
         } else {
           const output = data.output || '(no output)';
-          out.innerHTML = `<span class="prompt">$ ${escHtml(command)}</span>\n<span class="output">${escHtml(output)}</span>`;
-          toast('Command executed');
+          const code = data.exit_status;
+          const codeCls = code === 0 ? 'info' : 'error';
+          out.innerHTML = `<span class="prompt">$ ${escHtml(command)}</span>\n<span class="output">${escHtml(output)}</span>\n<span class="${codeCls}">[exit ${escHtml(code)}] on ${escHtml(data.node)}</span>`;
+          toast(code === 0 ? 'Command executed' : `Command exited with ${code}`, code === 0 ? 'success' : 'error');
         }
       } catch (e) {
         out.innerHTML = `<span class="error">Error: ${escHtml(e.message)}</span>`;
@@ -1060,10 +1120,10 @@
         const payload = { name, ip, port };
         if (ssh_user) {
           payload.ssh_user = ssh_user;
-          payload.ssh_password = ssh_pass;
+          if (ssh_pass) payload.ssh_password = ssh_pass;
         }
 
-        const res = await fetch(`${CONTROLLER}/register`, {
+        const res = await apiFetch('/register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
@@ -1130,11 +1190,11 @@
       if (wantCleanup) {
         const u = document.getElementById('modal-ssh-user').value.trim();
         const p = document.getElementById('modal-ssh-pass').value;
-        if (u) { payload.ssh_user = u; payload.ssh_password = p; }
+        if (u) { payload.ssh_user = u; if (p) payload.ssh_password = p; }
       }
 
       try {
-        const res = await fetch(`${CONTROLLER}/nodes/${encodeURIComponent(name)}`, {
+        const res = await apiFetch(`/nodes/${encodeURIComponent(name)}`, {
           method: 'DELETE',
           headers: Object.keys(payload).length > 0 ? { 'Content-Type': 'application/json' } : {},
           body: Object.keys(payload).length > 0 ? JSON.stringify(payload) : undefined,

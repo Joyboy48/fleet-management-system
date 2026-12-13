@@ -1,4 +1,5 @@
 #include "httplib.h"
+#include "config.h"
 #include "ssh_executor.h"
 #include "health_checker.h"
 #include "sqlite_db.h"
@@ -9,42 +10,42 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <unordered_map>
 #include <mutex>
 #include <thread>
+#include <chrono>
 #include <filesystem>
 #include <csignal>
 #include <atomic>
 #include <regex>
+#include <unistd.h>
 #include <nlohmann/json.hpp>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------------------
-// Global state — protected by nodes_mutex
+// Global state: nodes is protected by nodes_mutex
 // ---------------------------------------------------------------------------
 std::vector<Node> nodes;
 std::mutex nodes_mutex;
 
-// Path to the Prometheus targets file — resolved at startup relative to the
-// project root so there are no hardcoded /home/joyboy/... paths.
+// Resolved at startup relative to the binary, so there are no hardcoded paths.
 std::string targets_file;
 std::string nodes_file;
 std::string audit_log_file;
 
-// Global audit logger (initialized in main after path resolution)
+static Config g_cfg;
 static AuditLogger* g_audit = nullptr;
-
-// Global metrics registry
 static MetricsRegistry* g_metrics = nullptr;
 
-// Simple shared-secret API key — set via environment variable FLEET_API_KEY.
-// If unset, auth is disabled (local dev convenience).
-static std::string api_key;
-
-// Graceful shutdown flag
 static std::atomic<bool> shutdown_requested{false};
 static httplib::Server* g_server_ptr = nullptr;
+
+static constexpr size_t kMaxBodyBytes    = 64 * 1024;
+static constexpr size_t kMaxCommandBytes = 4096;
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -57,46 +58,132 @@ static std::string resolve_path(const std::string& rel) {
     return (exe_dir / rel).string();
 }
 
-// Validate a node name: only alphanumerics, hyphens, underscores allowed.
-// This prevents shell injection when the name is used in docker commands.
+// Node names end up in docker commands, so keep them to a safe charset.
 static bool is_valid_node_name(const std::string& name) {
     if (name.empty() || name.size() > 64) return false;
     static const std::regex pattern("^[a-zA-Z0-9_-]+$");
     return std::regex_match(name, pattern);
 }
 
-// SQLite integration replaced load_nodes_from_file() and save_nodes_to_file_locked()
+// Hostname, IPv4 or IPv6 literal. No spaces, no shell metacharacters.
+static bool is_valid_host(const std::string& host) {
+    if (host.empty() || host.size() > 253) return false;
+    static const std::regex pattern("^[A-Za-z0-9.:-]+$");
+    return std::regex_match(host, pattern) && host[0] != '-';
+}
 
-// Add a target to Prometheus targets.json (deduplicates by ip:port).
-static bool add_prometheus_target(const std::string& ip, int port) {
-    std::ifstream in(targets_file);
-    if (!in.is_open()) {
-        std::cerr << "[ERROR] Cannot open targets file: " << targets_file << "\n";
+static bool is_valid_ssh_user(const std::string& user) {
+    if (user.empty() || user.size() > 32) return false;
+    static const std::regex pattern("^[A-Za-z_][A-Za-z0-9_.-]*$");
+    return std::regex_match(user, pattern);
+}
+
+static void json_error(httplib::Response& res, int status, const std::string& msg) {
+    res.status = status;
+    res.set_content(json{{"error", msg}}.dump(), "application/json");
+}
+
+// Compare without an early exit, so response time doesn't leak how many
+// leading characters of a guessed key were right.
+static bool constant_time_equals(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+// Identifier for the audit log. Never write the key itself.
+static std::string actor_id() {
+    if (g_cfg.api_key.empty()) return "anonymous (auth disabled)";
+    return "api-key:..." + g_cfg.api_key.substr(g_cfg.api_key.size() - 4);
+}
+
+static SshRequest make_ssh_request(const std::string& host, const std::string& user,
+                                   const std::string& command, int port,
+                                   const std::string& password) {
+    SshRequest r;
+    r.host                 = host;
+    r.user                 = user;
+    r.command              = command;
+    r.port                 = port;
+    r.password             = password;
+    r.private_key_path     = g_cfg.ssh_key_path;
+    r.known_hosts_path     = g_cfg.ssh_known_hosts;
+    r.accept_new_host_keys = (g_cfg.ssh_host_key_policy == "accept-new");
+    r.allow_password       = g_cfg.allow_ssh_password;
+    r.timeout_sec          = g_cfg.ssh_timeout_sec;
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Brute-force protection: at most kMaxAuthFailures bad keys per client IP
+// per kAuthWindow. After that, requests get 429 until the window passes.
+// ---------------------------------------------------------------------------
+static constexpr int  kMaxAuthFailures = 10;
+static constexpr auto kAuthWindow      = std::chrono::seconds(60);
+
+struct FailureWindow {
+    int count = 0;
+    std::chrono::steady_clock::time_point start;
+};
+static std::unordered_map<std::string, FailureWindow> g_auth_failures;
+static std::mutex g_auth_failures_mutex;
+
+static bool is_locked_out(const std::string& ip) {
+    std::lock_guard<std::mutex> lock(g_auth_failures_mutex);
+    auto it = g_auth_failures.find(ip);
+    if (it == g_auth_failures.end()) return false;
+    if (std::chrono::steady_clock::now() - it->second.start > kAuthWindow) {
+        g_auth_failures.erase(it);
         return false;
     }
+    return it->second.count >= kMaxAuthFailures;
+}
 
-    json data;
-    try {
-        data = json::parse(in);
-    } catch (...) {
-        data = json::array();
-    }
-    in.close();
-
-    std::string target = ip + ":" + std::to_string(port);
-
-    for (auto& t : data) {
-        if (!t["targets"].empty() && t["targets"][0] == target) {
-            std::cout << "[INFO] Target already in Prometheus: " << target << "\n";
-            return false; // duplicate
+static void record_auth_failure(const std::string& ip) {
+    std::lock_guard<std::mutex> lock(g_auth_failures_mutex);
+    auto now = std::chrono::steady_clock::now();
+    // Keep the map bounded: drop expired windows when it grows.
+    if (g_auth_failures.size() > 10000) {
+        for (auto it = g_auth_failures.begin(); it != g_auth_failures.end(); ) {
+            it = (now - it->second.start > kAuthWindow) ? g_auth_failures.erase(it) : std::next(it);
         }
     }
+    auto& w = g_auth_failures[ip];
+    if (w.count == 0 || now - w.start > kAuthWindow) {
+        w.count = 0;
+        w.start = now;
+    }
+    ++w.count;
+}
 
-    json new_target;
-    new_target["targets"] = {target};
-    new_target["labels"]  = {{"job", "node_exporter"}};
-    data.push_back(new_target);
+// Returns false (and fills the response) if the request isn't authorized.
+static bool check_auth(const httplib::Request& req, httplib::Response& res) {
+    if (g_cfg.api_key.empty()) return true; // only possible with FLEET_ALLOW_NO_AUTH=1
 
+    if (is_locked_out(req.remote_addr)) {
+        res.set_header("Retry-After", "60");
+        json_error(res, 429, "Too many failed authentication attempts. Try again later.");
+        return false;
+    }
+    if (!constant_time_equals(req.get_header_value("X-API-Key"), g_cfg.api_key)) {
+        record_auth_failure(req.remote_addr);
+        if (g_audit) {
+            g_audit->log_event("unknown", req.remote_addr, "auth_failed",
+                               req.method + " " + req.path, "denied");
+        }
+        json_error(res, 401, "Unauthorized: invalid or missing X-API-Key");
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Prometheus file_sd targets
+// ---------------------------------------------------------------------------
+static std::mutex targets_mutex; // serialises read-modify-write of targets.json
+
+static bool write_targets_atomically(const json& data) {
     std::string tmp = targets_file + ".tmp";
     {
         std::ofstream out(tmp);
@@ -106,62 +193,59 @@ static bool add_prometheus_target(const std::string& ip, int port) {
         }
         out << data.dump(4);
     }
-    fs::rename(tmp, targets_file);
+    std::error_code ec;
+    fs::rename(tmp, targets_file, ec);
+    if (ec) {
+        std::cerr << "[ERROR] Cannot replace targets file: " << ec.message() << "\n";
+        return false;
+    }
+    return true;
+}
+
+static json read_targets() {
+    std::ifstream in(targets_file);
+    if (!in.is_open()) return json::array();
+    try {
+        json data = json::parse(in);
+        return data.is_array() ? data : json::array();
+    } catch (...) {
+        return json::array();
+    }
+}
+
+static bool target_matches(const json& entry, const std::string& target) {
+    return entry.contains("targets") && entry["targets"].is_array() &&
+           !entry["targets"].empty() && entry["targets"][0] == target;
+}
+
+static bool add_prometheus_target(const std::string& ip, int port) {
+    std::lock_guard<std::mutex> lock(targets_mutex);
+    json data = read_targets();
+    std::string target = ip + ":" + std::to_string(port);
+    for (auto& t : data) {
+        if (target_matches(t, target)) return false; // already present
+    }
+    data.push_back({{"targets", {target}}, {"labels", {{"job", "node_exporter"}}}});
+    if (!write_targets_atomically(data)) return false;
     std::cout << "[INFO] Added Prometheus target: " << target << "\n";
     return true;
 }
 
-// Remove a target from Prometheus targets.json.
 static bool remove_prometheus_target(const std::string& ip, int port) {
-    std::ifstream in(targets_file);
-    if (!in.is_open()) return false;
-
-    json data;
-    try {
-        data = json::parse(in);
-    } catch (...) {
-        return false;
-    }
-    in.close();
-
+    std::lock_guard<std::mutex> lock(targets_mutex);
+    json data = read_targets();
     std::string target = ip + ":" + std::to_string(port);
     bool found = false;
-
     for (auto it = data.begin(); it != data.end(); ) {
-        if (!(*it)["targets"].empty() && (*it)["targets"][0] == target) {
+        if (target_matches(*it, target)) {
             it = data.erase(it);
             found = true;
         } else {
             ++it;
         }
     }
-
-    if (found) {
-        std::string tmp = targets_file + ".tmp";
-        std::ofstream out(tmp);
-        if (out.is_open()) {
-            out << data.dump(4);
-            out.close();
-            fs::rename(tmp, targets_file);
-            std::cout << "[INFO] Removed Prometheus target: " << target << "\n";
-            return true;
-        }
-    }
-    return false;
-}
-
-// ---------------------------------------------------------------------------
-// Auth middleware helper — returns false and sets 401 if key mismatch
-// ---------------------------------------------------------------------------
-static bool check_auth(const httplib::Request& req, httplib::Response& res) {
-    if (api_key.empty()) return true; // auth disabled
-    auto key = req.get_header_value("X-API-Key");
-    if (key != api_key) {
-        res.status = 401;
-        res.set_content(R"({"error":"Unauthorized — invalid or missing X-API-Key"})",
-                        "application/json");
-        return false;
-    }
+    if (!found || !write_targets_atomically(data)) return false;
+    std::cout << "[INFO] Removed Prometheus target: " << target << "\n";
     return true;
 }
 
@@ -170,70 +254,70 @@ static bool check_auth(const httplib::Request& req, httplib::Response& res) {
 // ---------------------------------------------------------------------------
 static void handle_signal(int /*sig*/) {
     shutdown_requested = true;
-    if (g_server_ptr) {
-        g_server_ptr->stop();
-    }
+    if (g_server_ptr) g_server_ptr->stop();
 }
 
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 int main() {
-    // Install signal handlers for graceful shutdown
     std::signal(SIGTERM, handle_signal);
     std::signal(SIGINT,  handle_signal);
+    std::signal(SIGPIPE, SIG_IGN); // a client hanging up must not kill the server
 
-    // Optional API key from environment
-    const char* env_key = std::getenv("FLEET_API_KEY");
-    if (env_key && env_key[0] != '\0') {
-        api_key = env_key;
-        std::cout << "[INFO] API key authentication enabled.\n";
-    } else {
-        std::cout << "[WARN] FLEET_API_KEY not set — API authentication disabled.\n";
+    std::string cfg_error;
+    if (!load_config_from_env(g_cfg, cfg_error)) {
+        std::cerr << "[FATAL] " << cfg_error << "\n";
+        return 1;
     }
+    if (g_cfg.api_key.empty()) {
+        std::cout << "[WARN] FLEET_ALLOW_NO_AUTH=1: API authentication is DISABLED. "
+                     "Do not use this outside local development.\n";
+        if (g_cfg.bind_addr != "127.0.0.1" && g_cfg.bind_addr != "localhost" && g_cfg.bind_addr != "::1") {
+            std::cerr << "[FATAL] Refusing to listen on " << g_cfg.bind_addr
+                      << " with authentication disabled.\n";
+            return 1;
+        }
+    } else {
+        std::cout << "[INFO] API key authentication enabled.\n";
+    }
+    if (g_cfg.allow_ssh_password) {
+        std::cout << "[WARN] FLEET_ALLOW_SSH_PASSWORD=1: SSH password auth is enabled.\n";
+    }
+    std::cout << "[INFO] SSH host key policy: " << g_cfg.ssh_host_key_policy << "\n";
 
-    // Resolve paths relative to this binary (located in controller/)
-    // Project structure: controller/ is one level below project root.
+    // Project structure: controller/ is one level below the project root.
     targets_file   = resolve_path("../monitoring/targets.json");
     nodes_file     = resolve_path("../controller/data/nodes.db");
     audit_log_file = resolve_path("../controller/data/audit.log");
 
-    // Fallback: if the parent directory does not exist, we are likely running locally in controller/
+    // Fallback when running from inside controller/
     if (!fs::exists(fs::path(nodes_file).parent_path())) {
         nodes_file     = resolve_path("data/nodes.db");
         audit_log_file = resolve_path("data/audit.log");
     }
 
-    // Ensure the parent directory for nodes.json exists (first-run safety)
     fs::path nodes_dir = fs::path(nodes_file).parent_path();
     if (!nodes_dir.empty()) {
         std::error_code ec;
         fs::create_directories(nodes_dir, ec);
-        if (ec) {
-            std::cerr << "[WARN] Could not create nodes directory: " << ec.message() << "\n";
-        }
+        if (ec) std::cerr << "[WARN] Could not create data directory: " << ec.message() << "\n";
     }
 
     std::cout << "[INFO] targets_file : " << targets_file << "\n";
     std::cout << "[INFO] nodes_file   : " << nodes_file   << "\n";
 
-    // Resolve dashboard directory for static serving
     std::string dashboard_dir = resolve_path("../dashboard");
-    if (!fs::exists(dashboard_dir)) {
-        dashboard_dir = resolve_path("dashboard");
-    }
+    if (!fs::exists(dashboard_dir)) dashboard_dir = resolve_path("dashboard");
     std::cout << "[INFO] dashboard_dir: " << dashboard_dir << "\n";
 
-    // Initialize Audit Logger
     AuditLogger audit_logger(audit_log_file);
     g_audit = &audit_logger;
     std::cout << "[INFO] audit_log    : " << audit_log_file << "\n";
 
-    // Initialize Metrics Registry
     MetricsRegistry metrics;
     g_metrics = &metrics;
 
-    // Initialize SQLite DB and load nodes
     if (!db_init(nodes_file)) {
         std::cerr << "[FATAL] Failed to initialize SQLite database. Exiting.\n";
         return 1;
@@ -243,20 +327,28 @@ int main() {
         nodes = db_load_nodes();
     }
 
-    // Start background health monitor thread
     std::thread monitor(start_health_monitor, std::ref(nodes), std::ref(nodes_mutex));
     monitor.detach();
 
     httplib::Server server;
     g_server_ptr = &server;
+    server.set_payload_max_length(kMaxBodyBytes);
+
+    // CORS + security headers on every response
+    server.set_post_routing_handler([](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", g_cfg.cors_origin);
+        res.set_header("Vary", "Origin");
+        res.set_header("X-Content-Type-Options", "nosniff");
+        res.set_header("X-Frame-Options", "DENY");
+        res.set_header("Referrer-Policy", "no-referrer");
+    });
 
     // ------------------------------------------------------------------
-    // POST /register — add a new node to the registry + Prometheus
+    // POST /register: add a node to the registry + Prometheus
     // ------------------------------------------------------------------
     server.Post("/register", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "http://localhost:8000");
-        if (!check_auth(req, res)) return;
         if (g_metrics) g_metrics->increment_http_requests();
+        if (!check_auth(req, res)) return;
         try {
             auto body = json::parse(req.body);
 
@@ -264,109 +356,81 @@ int main() {
             std::string ip   = body.value("ip",   "");
             int port         = body.value("port", 0);
 
-            // Optional SSH credentials for auto-starting the exporter
+            // Optional SSH details for auto-starting the exporter
             std::string ssh_user = body.value("ssh_user", "");
             std::string ssh_pass = body.value("ssh_password", "");
             int ssh_port         = body.value("ssh_port", 22);
 
-            // Validate name — must be alphanumeric/hyphens/underscores only
             if (!is_valid_node_name(name)) {
-                res.status = 400;
-                res.set_content(R"({"error":"name must be alphanumeric/hyphens/underscores, max 64 chars"})",
-                                "application/json");
-                return;
+                return json_error(res, 400, "name must be alphanumeric/hyphens/underscores, max 64 chars");
             }
-
-            if (ip.empty() || port == 0) {
-                res.status = 400;
-                res.set_content(R"({"error":"name, ip, and port are required"})",
-                                "application/json");
-                return;
+            if (!is_valid_host(ip)) {
+                return json_error(res, 400, "ip must be a valid hostname or IP address");
             }
-
-            // Validate port range
             if (port < 1 || port > 65535) {
-                res.status = 400;
-                res.set_content(R"({"error":"port must be in range 1-65535"})",
-                                "application/json");
-                return;
+                return json_error(res, 400, "port must be in range 1-65535");
+            }
+            if (!ssh_user.empty()) {
+                if (!is_valid_ssh_user(ssh_user)) return json_error(res, 400, "invalid ssh_user");
+                if (ssh_port < 1 || ssh_port > 65535) return json_error(res, 400, "ssh_port must be in range 1-65535");
+                if (!ssh_pass.empty() && !g_cfg.allow_ssh_password) {
+                    return json_error(res, 400, "SSH password auth is disabled on this controller; use SSH keys");
+                }
             }
 
-            // Check duplicates and secure an available port
             {
                 std::lock_guard<std::mutex> lock(nodes_mutex);
 
-                // Check if node name already exists
                 for (auto& n : nodes) {
-                    if (n.name == name) {
-                        res.status = 409;
-                        res.set_content(R"({"error":"node already registered"})",
-                                        "application/json");
-                        return;
-                    }
+                    if (n.name == name) return json_error(res, 409, "node already registered");
                 }
 
-                // Auto-increment port if it's already in use by another node
+                // Auto-increment the port if another node already uses it
                 bool port_taken = true;
                 while (port_taken) {
                     port_taken = false;
                     for (auto& n : nodes) {
                         if (n.port == port) {
                             port_taken = true;
-                            port++;
-                            if (port > 65535) {
-                                res.status = 500;
-                                res.set_content(R"({"error":"no available ports"})",
-                                                "application/json");
-                                return;
-                            }
+                            if (++port > 65535) return json_error(res, 500, "no available ports");
                             std::cout << "[INFO] Port collision detected, trying port " << port << " instead\n";
                             break;
                         }
                     }
                 }
 
-                // Persist to DB first, then add to in-memory registry.
-                // db_insert_node may return false for two reasons:
-                //   1. UNIQUE constraint — node already in DB but NOT in memory
-                //      (e.g. controller restarted after a registration in a previous
-                //       session). Recovery: load from DB into memory.
-                //   2. A real DB error — return 500.
+                // db_insert_node can fail because the node is already in the DB
+                // but not in memory (desync after a restart): recover in that case.
                 Node new_node {name, ip, port, "UNKNOWN", "UNKNOWN"};
                 if (!db_insert_node(new_node)) {
-                    // Check if it's already in the DB (constraint violation / desync)
-                    auto db_nodes = db_load_nodes();
                     bool found_in_db = false;
-                    for (auto& dn : db_nodes) {
+                    for (auto& dn : db_load_nodes()) {
                         if (dn.name == name) {
-                            // Recover: add to in-memory list so future calls work
                             nodes.push_back({dn.name, dn.ip, dn.port, "UNKNOWN", "UNKNOWN"});
                             found_in_db = true;
-                            std::cout << "[INFO] Recovered node '" << name
-                                      << "' from DB into memory (desync fix)\n";
+                            std::cout << "[INFO] Recovered node '" << name << "' from DB into memory\n";
                             break;
                         }
                     }
-                    if (!found_in_db) {
-                        res.status = 500;
-                        res.set_content(R"({"error":"database insert failed"})", "application/json");
-                        return;
-                    }
+                    if (!found_in_db) return json_error(res, 500, "database insert failed");
                 } else {
                     nodes.push_back(new_node);
                 }
             }
 
-            // Update Prometheus targets.json (outside lock — file I/O only)
             add_prometheus_target(ip, port);
+            std::cout << "[INFO] Registered node: " << name << " at " << ip << ":" << port << "\n";
 
-            std::cout << "[INFO] Registered node: " << name
-                      << " at " << ip << ":" << port << "\n";
+            json resp = {
+                {"status", "registered"},
+                {"name",   name},
+                {"ip",     ip},
+                {"port",   port},
+                {"ssh_auto_start", !ssh_user.empty()}
+            };
 
-            std::string ssh_output = "";
             if (!ssh_user.empty()) {
-                std::cout << "[INFO] Auto-starting Exporter via SSH on " << ip << "...\n";
-                // Node Exporter Docker command — port is already validated numeric
+                // name and port are validated above, so they are safe in this command
                 std::string docker_cmd =
                     "FINAL_PORT=" + std::to_string(port) + "; "
                     "while ss -tln | grep -q \":$FINAL_PORT \"; do "
@@ -375,39 +439,30 @@ int main() {
                     "docker run -d --rm --name " + name +
                     " -p $FINAL_PORT:9100 quay.io/prometheus/node-exporter:v1.8.2"
                     " && echo \"Started on port $FINAL_PORT\"";
-                try {
-                    ssh_output = run_ssh_command(ip, ssh_user, ssh_pass, docker_cmd, ssh_port);
-                    std::cout << "[SSH] Output received (" << ssh_output.size() << " bytes)\n";
-                } catch (const std::exception& e) {
-                    ssh_output = std::string("SSH Error: ") + e.what();
-                    std::cerr << "[ERROR] Auto-start failed: " << e.what() << "\n";
-                }
+                SshResult r = run_ssh_command(make_ssh_request(ip, ssh_user, docker_cmd, ssh_port, ssh_pass));
+                if (g_metrics) g_metrics->increment_ssh_commands();
+                resp["ssh_ok"]          = r.ok;
+                resp["ssh_exit_status"] = r.exit_status;
+                resp["ssh_output"]      = ssh_result_to_text(r);
             }
 
-            json resp = {
-                {"status", "registered"},
-                {"name",   name},
-                {"ip",     ip},
-                {"port",   port},
-                {"ssh_auto_start", !ssh_user.empty()},
-                {"ssh_output",     ssh_output}
-            };
-            res.set_content(resp.dump(), "application/json");
+            if (g_audit) {
+                g_audit->log_event(actor_id(), req.remote_addr, "register", name, "success",
+                                   ip + ":" + std::to_string(port));
+            }
+            res.set_content(resp.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
 
         } catch (const std::exception& e) {
-            res.status = 400;
-            json err = {{"error", std::string("Bad request: ") + e.what()}};
-            res.set_content(err.dump(), "application/json");
+            json_error(res, 400, std::string("Bad request: ") + e.what());
         }
     });
 
     // ------------------------------------------------------------------
-    // GET /nodes — return all nodes and their health status
+    // GET /nodes: all nodes and their health status
     // ------------------------------------------------------------------
     server.Get("/nodes", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "http://localhost:8000");
-        if (!check_auth(req, res)) return;
         if (g_metrics) g_metrics->increment_http_requests();
+        if (!check_auth(req, res)) return;
         json response = json::array();
         int total = 0, up = 0;
         {
@@ -428,71 +483,107 @@ int main() {
     });
 
     // ------------------------------------------------------------------
-    // POST /command — execute a remote SSH command on a node
+    // POST /command: run a command over SSH on a REGISTERED node
+    //
+    // Body: { "node": "node1" }  or  { "host": "<ip of a registered node>" }
+    //       plus "user", "command", optional "ssh_port" and "password".
+    // Arbitrary hosts are refused, so the controller can't be used to pivot
+    // into machines that aren't part of the fleet.
     // ------------------------------------------------------------------
     server.Post("/command", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "http://localhost:8000");
-        if (!check_auth(req, res)) return;
         if (g_metrics) g_metrics->increment_http_requests();
+        if (!check_auth(req, res)) return;
         try {
             auto body = json::parse(req.body);
 
-            std::string host    = body.value("host",     "");
-            std::string user    = body.value("user",     "");
-            std::string password= body.value("password", "");
-            std::string command = body.value("command",  "");
-            int ssh_port        = body.value("ssh_port", 22);
+            std::string node_name = body.value("node",     "");
+            std::string host      = body.value("host",     "");
+            std::string user      = body.value("user",     "");
+            std::string password  = body.value("password", "");
+            std::string command   = body.value("command",  "");
+            int ssh_port          = body.value("ssh_port", 22);
 
-            std::string key_path = body.value("private_key_path", "");
-
-            if (host.empty() || user.empty() || command.empty()) {
-                res.status = 400;
-                res.set_content(R"({"error":"host, user, and command are required"})",
-                                "application/json");
-                return;
+            if ((node_name.empty() && host.empty()) || user.empty() || command.empty()) {
+                return json_error(res, 400, "node (or host), user, and command are required");
+            }
+            if (body.contains("private_key_path")) {
+                return json_error(res, 400, "private_key_path is no longer accepted; "
+                                            "configure FLEET_SSH_KEY on the controller");
+            }
+            if (!is_valid_ssh_user(user))           return json_error(res, 400, "invalid user");
+            if (ssh_port < 1 || ssh_port > 65535)   return json_error(res, 400, "ssh_port must be in range 1-65535");
+            if (command.size() > kMaxCommandBytes)  return json_error(res, 400, "command too long (max 4096 bytes)");
+            if (!password.empty() && !g_cfg.allow_ssh_password) {
+                return json_error(res, 400, "SSH password auth is disabled on this controller; use SSH keys");
             }
 
-            std::string output = run_ssh_command(host, user, password, command, ssh_port, key_path);
+            // Resolve the target against the registry
+            std::string target_host, target_name;
+            {
+                std::lock_guard<std::mutex> lock(nodes_mutex);
+                for (auto& n : nodes) {
+                    if ((!node_name.empty() && n.name == node_name) ||
+                        (node_name.empty() && n.ip == host)) {
+                        target_host = n.ip;
+                        target_name = n.name;
+                        break;
+                    }
+                }
+            }
+            if (target_host.empty()) {
+                if (g_audit) {
+                    g_audit->log_event(actor_id(), req.remote_addr, "command",
+                                       node_name.empty() ? host : node_name, "denied",
+                                       "target is not a registered node: " + command);
+                }
+                return json_error(res, 403, "target is not a registered fleet node");
+            }
 
+            SshResult r = run_ssh_command(make_ssh_request(target_host, user, command, ssh_port, password));
             if (g_metrics) g_metrics->increment_ssh_commands();
 
-            // Audit log
             if (g_audit) {
-                auto caller = req.get_header_value("X-API-Key");
-                g_audit->log_command(caller.empty() ? "anonymous" : caller, host, command, output);
+                g_audit->log_event(actor_id(), req.remote_addr, "command",
+                                   target_name + " (" + user + "@" + target_host + ")",
+                                   r.ok ? "success" : "failure",
+                                   r.ok ? command : command + " | error: " + r.error,
+                                   r.exit_status);
             }
 
-            json resp = {{"host", host}, {"command", command}, {"output", output}};
-            res.set_content(resp.dump(), "application/json");
+            json resp = {
+                {"node",        target_name},
+                {"host",        target_host},
+                {"command",     command},
+                {"ok",          r.ok},
+                {"exit_status", r.exit_status},
+                {"stdout",      r.stdout_data},
+                {"stderr",      r.stderr_data},
+                {"truncated",   r.truncated},
+                {"output",      ssh_result_to_text(r)} // combined, for older clients
+            };
+            if (!r.ok) {
+                resp["error"] = r.error;
+                res.status = r.timed_out ? 504 : 502;
+            }
+            res.set_content(resp.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
 
         } catch (const std::exception& e) {
-            res.status = 400;
-            json err = {{"error", std::string("Bad request: ") + e.what()}};
-            res.set_content(err.dump(), "application/json");
+            json_error(res, 400, std::string("Bad request: ") + e.what());
         }
     });
 
     // ------------------------------------------------------------------
-    // DELETE /nodes/:name — remove a node from the registry + Prometheus
-    // Uses ([^/]+) instead of (.*) to prevent multi-segment name matching
+    // DELETE /nodes/:name: remove a node from the registry + Prometheus
     // ------------------------------------------------------------------
     server.Delete(R"(/nodes/([^/]+))", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "http://localhost:8000");
-        if (!check_auth(req, res)) return;
         if (g_metrics) g_metrics->increment_http_requests();
+        if (!check_auth(req, res)) return;
         std::string name = req.matches[1];
+        if (!is_valid_node_name(name)) return json_error(res, 400, "invalid node name");
 
-        if (name.empty()) {
-            res.status = 400;
-            res.set_content(R"({"error":"node name is required"})", "application/json");
-            return;
-        }
-
-        // Optional SSH parameters for auto-cleaning the Docker container
-        std::string ssh_user = "";
-        std::string ssh_pass = "";
+        // Optional SSH details for stopping the exporter container
+        std::string ssh_user, ssh_pass;
         int ssh_port = 22;
-
         if (!req.body.empty()) {
             try {
                 auto body = json::parse(req.body);
@@ -500,69 +591,62 @@ int main() {
                 ssh_pass = body.value("ssh_password", "");
                 ssh_port = body.value("ssh_port", 22);
             } catch (...) {
-                // Ignore parsing errors — SSH cleanup is optional
+                return json_error(res, 400, "invalid JSON body");
+            }
+        }
+        if (!ssh_user.empty()) {
+            if (!is_valid_ssh_user(ssh_user)) return json_error(res, 400, "invalid ssh_user");
+            if (ssh_port < 1 || ssh_port > 65535) return json_error(res, 400, "ssh_port must be in range 1-65535");
+            if (!ssh_pass.empty() && !g_cfg.allow_ssh_password) {
+                return json_error(res, 400, "SSH password auth is disabled on this controller; use SSH keys");
             }
         }
 
         bool found = false;
         std::string ip;
         int port = 0;
-
-        // Remove from in-memory registry and persist (single lock)
         {
             std::lock_guard<std::mutex> lock(nodes_mutex);
             for (auto it = nodes.begin(); it != nodes.end(); ++it) {
                 if (it->name == name) {
                     ip   = it->ip;
                     port = it->port;
-                    if (!db_delete_node(name)) {
-                        res.status = 500;
-                        res.set_content(R"({"error":"database delete failed"})", "application/json");
-                        return;
-                    }
+                    if (!db_delete_node(name)) return json_error(res, 500, "database delete failed");
                     nodes.erase(it);
                     found = true;
                     break;
                 }
             }
         }
+        if (!found) return json_error(res, 404, "node not found");
 
-        if (!found) {
-            res.status = 404;
-            res.set_content(R"({"error":"node not found"})", "application/json");
-            return;
-        }
-
-        // Update Prometheus targets.json
         remove_prometheus_target(ip, port);
-
         std::cout << "[INFO] Removed node: " << name << " at " << ip << ":" << port << "\n";
 
-        std::string ssh_output = "";
+        json resp = {
+            {"status",      "removed"},
+            {"name",        name},
+            {"ssh_cleanup", !ssh_user.empty()}
+        };
         if (!ssh_user.empty()) {
-            std::cout << "[INFO] Auto-stopping Exporter container via SSH on " << ip << "...\n";
-            // name is validated at registration — safe to use in docker command
+            // name is validated, so it's safe in this command
             std::string docker_cmd = "docker stop " + name + " && docker rm " + name;
-            try {
-                ssh_output = run_ssh_command(ip, ssh_user, ssh_pass, docker_cmd, ssh_port);
-                std::cout << "[SSH] Container stop output received (" << ssh_output.size() << " bytes)\n";
-            } catch (const std::exception& e) {
-                ssh_output = std::string("SSH Error: ") + e.what();
-                std::cerr << "[ERROR] Auto-stop failed: " << e.what() << "\n";
-            }
+            SshResult r = run_ssh_command(make_ssh_request(ip, ssh_user, docker_cmd, ssh_port, ssh_pass));
+            if (g_metrics) g_metrics->increment_ssh_commands();
+            resp["ssh_ok"]     = r.ok;
+            resp["ssh_output"] = ssh_result_to_text(r);
         }
 
-        json resp = {
-            {"status", "removed"},
-            {"name",   name},
-            {"ssh_cleanup", !ssh_user.empty()},
-            {"ssh_output",  ssh_output}
-        };
-        res.set_content(resp.dump(), "application/json");
+        if (g_audit) {
+            g_audit->log_event(actor_id(), req.remote_addr, "delete", name, "success",
+                               ip + ":" + std::to_string(port));
+        }
+        res.set_content(resp.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
     });
 
     // ------------------------------------------------------------------
-    // GET /metrics — Prometheus text format for controller self-monitoring
+    // GET /metrics: Prometheus text format (unauthenticated so Prometheus
+    // can scrape it; contains counters only, no secrets)
     // ------------------------------------------------------------------
     server.Get("/metrics", [](const httplib::Request&, httplib::Response& res) {
         if (!g_metrics) {
@@ -573,58 +657,55 @@ int main() {
     });
 
     // ------------------------------------------------------------------
-    // GET /audit — return last 50 audit log entries
+    // GET /audit: last 50 audit log entries
     // ------------------------------------------------------------------
     server.Get("/audit", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "http://localhost:8000");
         if (!check_auth(req, res)) return;
-        if (!g_audit) {
-            res.set_content("[]", "application/json");
-            return;
-        }
-        res.set_content(g_audit->get_entries(50), "application/json");
+        res.set_content(g_audit ? g_audit->get_entries(50) : "[]", "application/json");
     });
 
     // ------------------------------------------------------------------
-    // GET /health — controller self-check
+    // GET /health: controller liveness (unauthenticated)
     // ------------------------------------------------------------------
     server.Get("/health", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "http://localhost:8000");
-        json resp = {{"status", "ok"}, {"service", "fleet-controller"}};
+        json resp = {{"status", "ok"}, {"service", "fleet-controller"},
+                     {"auth", g_cfg.api_key.empty() ? "disabled" : "enabled"}};
         res.set_content(resp.dump(), "application/json");
     });
 
-    // OPTIONS pre-flight for CORS (needed by the web dashboard)
+    // CORS pre-flight
     server.Options(".*", [](const httplib::Request&, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "http://localhost:8000");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key");
+        res.set_header("Access-Control-Max-Age", "600");
         res.status = 204;
     });
 
-    std::cout << "[INFO] Fleet Controller running on http://0.0.0.0:8000\n";
-    std::cout << "[INFO] Endpoints:\n"
-              << "        GET    /health\n"
-              << "        GET    /nodes\n"
-              << "        GET    /metrics\n"
-              << "        GET    /audit\n"
-              << "        POST   /register\n"
-              << "        POST   /command\n"
-              << "        DELETE /nodes/:name\n";
-
-    // Serve the dashboard/ directory as static files at "/"
-    // Must be registered AFTER all API routes so API takes priority.
+    // Serve the dashboard/ directory at "/" (after API routes, so they win)
     if (fs::exists(dashboard_dir)) {
         if (!server.set_mount_point("/", dashboard_dir)) {
             std::cerr << "[WARN] Failed to mount dashboard dir: " << dashboard_dir << "\n";
-        } else {
-            std::cout << "[INFO] Web Dashboard → http://localhost:8000/\n";
         }
     } else {
         std::cerr << "[WARN] Dashboard directory not found: " << dashboard_dir << "\n";
     }
 
-    server.listen("0.0.0.0", 8000);
+    std::cout << "[INFO] Fleet Controller listening on http://" << g_cfg.bind_addr << ":" << g_cfg.port << "\n"
+              << "[INFO] Endpoints:\n"
+              << "        GET    /health        (public)\n"
+              << "        GET    /metrics       (public)\n"
+              << "        GET    /nodes\n"
+              << "        GET    /audit\n"
+              << "        POST   /register\n"
+              << "        POST   /command\n"
+              << "        DELETE /nodes/:name\n";
+
+    if (!server.listen(g_cfg.bind_addr, g_cfg.port)) {
+        if (!shutdown_requested) {
+            std::cerr << "[FATAL] Could not listen on " << g_cfg.bind_addr << ":" << g_cfg.port << "\n";
+            return 1;
+        }
+    }
     std::cout << "[INFO] Fleet Controller stopped cleanly.\n";
     return 0;
 }
