@@ -1,0 +1,29 @@
+#ifndef CONFIG_H
+#define CONFIG_H
+
+#include <string>
+
+// Runtime configuration, loaded once at startup from environment variables.
+// Defaults are secure: auth required, localhost-only bind, strict SSH host
+// key checking, no SSH password auth.
+struct Config {
+    // --- HTTP API ---
+    std::string bind_addr   = "127.0.0.1";             // FLEET_BIND_ADDR
+    int         port        = 8000;                    // FLEET_PORT
+    std::string cors_origin = "http://localhost:8000"; // FLEET_CORS_ORIGIN
+    std::string api_key;                               // FLEET_API_KEY (required)
+    bool        allow_no_auth = false;                 // FLEET_ALLOW_NO_AUTH=1 (dev only)
+
+    // --- SSH ---
+    std::string ssh_key_path;                          // FLEET_SSH_KEY (controller-side private key)
+    std::string ssh_known_hosts;                       // FLEET_SSH_KNOWN_HOSTS (default: ~/.ssh/known_hosts)
+    std::string ssh_host_key_policy = "strict";        // FLEET_SSH_HOST_KEY_POLICY: strict | accept-new
+    bool        allow_ssh_password  = false;           // FLEET_ALLOW_SSH_PASSWORD=1
+    int         ssh_timeout_sec     = 30;              // FLEET_SSH_TIMEOUT
+};
+
+// Parses the environment. On invalid configuration, writes the reason to
+// `error` and returns false.
+bool load_config_from_env(Config& cfg, std::string& error);
+
+#endif

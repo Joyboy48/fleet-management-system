@@ -25,5 +25,11 @@ monitoring/grafana/data/
 interview_prep.md
 interview_features_explanation.md
 
-# ── Docs / project reports (local only) ──────────────────────────────────────
-docs/
+# ── Runtime data (never commit) ──────────────────────────────────────────────
+# Prometheus TSDB written to the repo root when launched from there
+/data/
+controller/data/*.db
+controller/data/*.db-journal
+controller/data/audit.log
+controller/data/.api_key
+*.tmp

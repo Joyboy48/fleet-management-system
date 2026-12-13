@@ -2,7 +2,7 @@ CXX      = g++
 CXXFLAGS = -std=c++17 -Iinclude -Wall -Wextra -pthread
 LIBS     = -lssh -lsqlite3
 
-SRCS = src/main.cpp src/ssh_executor.cpp src/health_checker.cpp src/sqlite_db.cpp src/audit_logger.cpp src/metrics.cpp
+SRCS = src/main.cpp src/config.cpp src/ssh_executor.cpp src/health_checker.cpp src/sqlite_db.cpp src/audit_logger.cpp src/metrics.cpp
 OBJS = $(SRCS:src/%.cpp=build/%.o)
 OUT  = controller
 
