@@ -1,6 +1,9 @@
 # ── Build artifacts ──────────────────────────────────────────────────────────
 controller/controller
 controller/build/
+controller/build-asan/
+controller/build-tsan/
+compile_commands.json
 
 # ── C++ dependency & object files ────────────────────────────────────────────
 *.o

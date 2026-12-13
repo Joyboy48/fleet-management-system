@@ -16,6 +16,9 @@ sudo apt install -y \
     libsqlite3-dev \
     g++ \
     make \
+    cmake \
+    pkg-config \
+    libgtest-dev \
     python3
 
 # ── Grafana ───────────────────────────────────────────────────────────────────
