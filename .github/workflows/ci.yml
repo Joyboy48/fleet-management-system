@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEPS: g++ make cmake pkg-config libssh-dev nlohmann-json3-dev libsqlite3-dev libgtest-dev
+
+jobs:
+  build-and-test:
+    name: Build + unit tests (-Werror)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq $DEPS
+      - name: Configure
+        working-directory: controller
+        run: cmake -S . -B build -DFLEET_BUILD_TESTS=ON -DFLEET_WERROR=ON
+      - name: Build
+        working-directory: controller
+        run: cmake --build build -j "$(nproc)"
+      - name: Unit tests
+        working-directory: controller
+        run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    name: Sanitizer (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [asan, tsan]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq $DEPS
+      - name: Run unit tests under ${{ matrix.target }}
+        working-directory: controller
+        run: make ${{ matrix.target }}
+
+  security-smoke:
+    name: End-to-end security checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, start sshd + controller, run 31 checks
+        run: docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 bash /src/tests/security_smoke.sh
+
+  config-lint:
+    name: Prometheus config + alert rules
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: promtool check
+        run: |
+          docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint promtool prom/prometheus:v2.53.1 check rules /m/alerts.yml
+          docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint promtool prom/prometheus:v2.53.1 check config /m/prometheus.yml

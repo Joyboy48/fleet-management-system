@@ -1,4 +1,4 @@
-#include "audit_logger.h"
+#include "infra/audit_logger.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <sstream>
@@ -9,12 +9,15 @@
 
 using json = nlohmann::json;
 
-// Returns ISO-8601 UTC timestamp string
+// Returns ISO-8601 UTC timestamp string.
+// gmtime_r, not std::gmtime: gmtime returns a shared static buffer, which
+// races when several request threads log at once (found by ThreadSanitizer).
 static std::string utc_now() {
-    auto now = std::chrono::system_clock::now();
-    std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::time_t tt = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    struct tm tm_buf{};
+    gmtime_r(&tt, &tm_buf);
     char buf[32];
-    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&tt));
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_buf);
     return buf;
 }
 

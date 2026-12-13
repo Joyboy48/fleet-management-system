@@ -1,0 +1,6 @@
+# Normalise line endings in the repo; shell scripts must stay LF even on Windows
+# checkouts, or bash fails when they run in WSL, Docker or CI.
+* text=auto
+*.sh text eol=lf
+Makefile text eol=lf
+*.db binary

@@ -8,7 +8,7 @@
 set -u
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq >/dev/null
-apt-get install -y -qq g++ make libssh-dev nlohmann-json3-dev libsqlite3-dev openssh-server curl jq >/dev/null 2>&1
+apt-get install -y -qq g++ make cmake pkg-config libssh-dev nlohmann-json3-dev libsqlite3-dev openssh-server curl jq >/dev/null 2>&1
 
 cp -r /src /proj && cd /proj/controller && make clean >/dev/null && make >/dev/null 2>&1 || { echo "BUILD FAILED"; exit 1; }
 mkdir -p /proj/monitoring && echo '[]' > /proj/monitoring/targets.json

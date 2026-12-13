@@ -1,5 +1,7 @@
 # Distributed Linux Fleet Management System
 
+[![CI](https://github.com/Joyboy48/fleet-management-system/actions/workflows/ci.yml/badge.svg)](https://github.com/Joyboy48/fleet-management-system/actions/workflows/ci.yml)
+
 A centralized platform to monitor and manage multiple Linux nodes remotely,
 collecting and visualizing system metrics using Prometheus and Grafana.
 
@@ -83,12 +85,36 @@ The controller can run commands on your machines, so it is locked down by defaul
 | `FLEET_SSH_TIMEOUT` | `30` | Seconds before an SSH command is aborted. |
 | `FLEET_ALLOW_NO_AUTH` | off | Set to `1` to run without an API key (**local development only**). |
 
-### Tests
+---
+
+## Building and Testing
+
+The controller builds with CMake. `make` in `controller/` is a thin wrapper around it.
 
 ```bash
-# Builds the controller, starts a real sshd and runs 31 security checks
+cd controller
+make          # build ./controller
+make test     # 62 unit tests (GoogleTest)
+make asan     # unit tests under AddressSanitizer + UndefinedBehaviorSanitizer
+make tsan     # unit tests under ThreadSanitizer
+```
+
+End-to-end security checks build the controller, start a real `sshd` and run 31 checks against the live API:
+
+```bash
 docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 bash /src/tests/security_smoke.sh
 ```
+
+**CI** (GitHub Actions) runs on every push and pull request:
+
+| Job | What it checks |
+|---|---|
+| Build + unit tests | Compiles with `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror` and runs all unit tests |
+| Sanitizers | Unit tests under ASan+UBSan and under TSan |
+| End-to-end security | `tests/security_smoke.sh` against a real SSH server |
+| Config lint | `promtool check config` / `check rules` on the Prometheus config and alerts |
+
+See [docs/architecture.md](docs/architecture.md) for the module layout and threading model.
 
 ---
 
@@ -145,7 +171,9 @@ Remove a registered node. Optionally stops its Docker container via SSH.
 
 ## Technologies
 
-- **C++17** — Fleet Controller (REST API + health monitor + SSH executor)
+- **C++17 + CMake** — Fleet Controller (REST API + health monitor + SSH executor)
+- **SQLite** — Node registry with versioned schema migrations
+- **GoogleTest + sanitizers + GitHub Actions** — Unit tests, ASan/UBSan/TSan, CI
 - **Docker** — Simulated Linux nodes running Prometheus Node Exporter
 - **Prometheus** — Metrics scraping + time-series storage
 - **Grafana** — Dashboard visualization (auto-provisioned)
@@ -159,11 +187,19 @@ Remove a registered node. Optionally stops its Docker container via SSH.
 ```
 fleet-management-system/
 ├── controller/
-│   ├── src/           main.cpp, config.cpp, ssh_executor.cpp, health_checker.cpp,
-│   │                  sqlite_db.cpp, audit_logger.cpp, metrics.cpp
-│   ├── include/       matching headers + httplib.h
-│   ├── data/          nodes.db (SQLite registry), audit.log, .api_key  (runtime, git-ignored)
-│   └── Makefile
+│   ├── src/
+│   │   ├── main.cpp       wiring, signal handling
+│   │   ├── app/           config (FLEET_* environment)
+│   │   ├── api/           auth_guard, routes
+│   │   ├── core/          node, validation, node_registry, health_monitor
+│   │   └── infra/         node_store (SQLite), ssh_executor, prometheus_targets,
+│   │                      audit_logger, metrics
+│   ├── tests/         GoogleTest unit tests
+│   ├── third_party/   httplib.h
+│   ├── data/          nodes.db, audit.log, .api_key  (runtime, git-ignored)
+│   ├── CMakeLists.txt
+│   └── Makefile       wrapper: make / test / asan / tsan
+├── .github/workflows/ci.yml
 ├── monitoring/
 │   ├── prometheus.yml
 │   ├── alerts.yml, alertmanager.yml
