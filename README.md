@@ -53,6 +53,54 @@ collecting and visualizing system metrics using Prometheus and Grafana.
 
 ---
 
+## Self-Healing
+
+The controller doesn't just alert when something breaks: it **fixes it, measures how long recovery took, and records everything.**
+
+```
+docker stop node2
+  → health monitor sees node2 DOWN               (≤ 5 s)
+  → NodeDown matches runbook "restart-exporter"  (mode: auto)
+  → guardrails pass → docker start node2
+  → node2 answers again → incident closed, recovery time recorded
+```
+
+**Two signal sources**
+- **Health monitor:** catches a dead node within one probe cycle, long before a Prometheus alert would fire.
+- **Alertmanager webhook** (`POST /alerts/webhook`): handles metric-based problems like a full disk or high CPU. It authenticates with `Authorization: Bearer <key>`.
+
+**Runbooks** live in [`controller/config/runbooks.json`](controller/config/runbooks.json). Alerts only choose *which* runbook runs. They never supply commands.
+
+| Runbook | Alert | Mode | Action |
+|---|---|---|---|
+| `restart-exporter` | `NodeDown` | **auto** | `docker start {{node}}` on the controller host |
+| `clean-disk` | `DiskAlmostFull` | **approve** | Vacuum the journal and delete old temp files over SSH |
+| `cpu-diagnostics` | `HighCpuUsage` | **dry-run** | Records the `ps` command it *would* run |
+
+**Modes:** `auto` runs immediately. `approve` waits for someone to click Approve in the dashboard (or call `POST /remediations/:id/approve`). `dry-run` records what would have run, so you can build trust in a runbook before letting it act.
+
+**Guardrails**, so automation can't make things worse:
+- **One active fix per node per runbook.** Duplicate alerts are ignored while a fix is in progress.
+- **Cooldown** between runs for the same node.
+- **Max attempts per hour per node.** After that the engine stops and says *"needs a human"*.
+- **Global circuit breaker.** If too many fixes run across the fleet in an hour, everything pauses.
+- **Local actions run without a shell** (`fork`/`execvp` with an argv list). Template values (`{{node}}`, `{{ip}}`, `{{port}}`) come from validated registry data.
+- **SSH actions** use the same verified-host-key, key-only SSH as `/command`.
+
+**Observability**
+- `fleet_remediations_total{runbook, result}` counts remediations by outcome.
+- `fleet_recovery_seconds` (a summary) and `fleet_last_recovery_seconds` track time to recovery.
+- Every state change is written to the audit log.
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /alerts/webhook` | Alertmanager receiver |
+| `GET /remediations?limit=N` | Summary (counts, average and last recovery time) + recent remediations |
+| `POST /remediations/:id/approve` · `/reject` | Decide on a pending remediation |
+| `GET /runbooks` | Loaded runbooks |
+
+---
+
 ## Security
 
 The controller can run commands on your machines, so it is locked down by default:
@@ -84,6 +132,7 @@ The controller can run commands on your machines, so it is locked down by defaul
 | `FLEET_ALLOW_SSH_PASSWORD` | off | Set to `1` to allow SSH password auth. |
 | `FLEET_SSH_TIMEOUT` | `30` | Seconds before an SSH command is aborted. |
 | `FLEET_ALLOW_NO_AUTH` | off | Set to `1` to run without an API key (**local development only**). |
+| `FLEET_RUNBOOKS` | `controller/config/runbooks.json` | Self-healing runbooks. If the default file is missing, self-healing is off. If this variable points to a missing file, or the file is invalid, startup stops. |
 
 ---
 
@@ -94,12 +143,12 @@ The controller builds with CMake. `make` in `controller/` is a thin wrapper arou
 ```bash
 cd controller
 make          # build ./controller
-make test     # 62 unit tests (GoogleTest)
+make test     # 105 unit tests (GoogleTest)
 make asan     # unit tests under AddressSanitizer + UndefinedBehaviorSanitizer
 make tsan     # unit tests under ThreadSanitizer
 ```
 
-End-to-end security checks build the controller, start a real `sshd` and run 31 checks against the live API:
+End-to-end checks build the controller, start a real `sshd` and run 56 checks against the live API, including a live self-heal (a real exporter is killed and must be restarted and measured back to healthy):
 
 ```bash
 docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 bash /src/tests/security_smoke.sh
@@ -111,7 +160,7 @@ docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 bash /src/tests/security_smoke.sh
 |---|---|
 | Build + unit tests | Compiles with `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror` and runs all unit tests |
 | Sanitizers | Unit tests under ASan+UBSan and under TSan |
-| End-to-end security | `tests/security_smoke.sh` against a real SSH server |
+| End-to-end | `tests/security_smoke.sh`: security checks against a real SSH server, plus a live self-healing scenario |
 | Config lint | `promtool check config` / `check rules` on the Prometheus config and alerts |
 
 See [docs/architecture.md](docs/architecture.md) for the module layout and threading model.

@@ -1,14 +1,16 @@
 #!/bin/bash
-# End-to-end security smoke test for the fleet controller.
+# End-to-end smoke test for the fleet controller.
 # Builds the controller, starts a real sshd, and checks auth, SSH host-key
-# policy, command restrictions, audit logging and limits.
+# policy, command restrictions, audit logging and limits. Then runs a live
+# self-healing scenario: a fake exporter is killed and must be detected,
+# restarted by a runbook, and measured back to healthy.
 #
 # Run from the project root (needs Docker):
 #   docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 bash /src/tests/security_smoke.sh
 set -u
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq >/dev/null
-apt-get install -y -qq g++ make cmake pkg-config libssh-dev nlohmann-json3-dev libsqlite3-dev openssh-server curl jq >/dev/null 2>&1
+apt-get install -y -qq g++ make cmake pkg-config libssh-dev nlohmann-json3-dev libsqlite3-dev openssh-server curl jq python3 >/dev/null 2>&1
 
 cp -r /src /proj && cd /proj/controller && make clean >/dev/null && make >/dev/null 2>&1 || { echo "BUILD FAILED"; exit 1; }
 mkdir -p /proj/monitoring && echo '[]' > /proj/monitoring/targets.json
@@ -34,6 +36,9 @@ API=http://127.0.0.1:8000
 env -u FLEET_API_KEY timeout 5 $C >/dev/null 2>&1; check "refuses to start without FLEET_API_KEY" "$?" "1"
 FLEET_API_KEY=short timeout 5 $C >/dev/null 2>&1;   check "refuses a short API key" "$?" "1"
 FLEET_ALLOW_NO_AUTH=1 FLEET_BIND_ADDR=0.0.0.0 timeout 5 $C >/dev/null 2>&1; check "refuses no-auth on 0.0.0.0" "$?" "1"
+
+FLEET_API_KEY=$KEY FLEET_RUNBOOKS=/nope/runbook.json timeout 5 $C >/dev/null 2>&1
+check "refuses a missing FLEET_RUNBOOKS file" "$?" "1"
 
 # --- strict host key policy (default) ---
 FLEET_API_KEY=$KEY $C >/tmp/ctrl.log 2>&1 &
@@ -96,5 +101,81 @@ check "oversized body rejected -> 413" \
 
 kill -TERM $CPID; wait $CPID; check "clean shutdown on SIGTERM" "$?" "0"
 
+# =========================== self-healing ===================================
+# A fake node exporter (python http.server serving /metrics). The NodeDown
+# runbook restarts it, exactly like the real one restarts a Docker container.
+mkdir -p /tmp/exp && echo 'fake_metric 1' > /tmp/exp/metrics
+cat > /tmp/runbooks.json <<'EOF'
+{
+  "global_max_per_hour": 50,
+  "runbooks": [
+    {"name": "restart-exporter", "alert": "NodeDown", "mode": "auto", "executor": "local",
+     "argv": ["sh", "-c", "cd /tmp/exp && (python3 -m http.server {{port}} --bind 127.0.0.1 >/dev/null 2>&1 &)"],
+     "cooldown_seconds": 0},
+    {"name": "clean-disk", "alert": "DiskAlmostFull", "mode": "approve", "executor": "local",
+     "argv": ["echo", "cleaned", "{{node}}"]},
+    {"name": "cpu-diagnostics", "alert": "HighCpuUsage", "mode": "dry-run", "executor": "local",
+     "argv": ["echo", "diag"]}
+  ]
+}
+EOF
+(cd /tmp/exp && python3 -m http.server 9200 --bind 127.0.0.1 >/dev/null 2>&1 &)
+
+FLEET_API_KEY=$KEY FLEET_RUNBOOKS=/tmp/runbooks.json $C >/tmp/ctrl2.log 2>&1 &
+CPID=$!; sleep 1
+H=(-H "X-API-Key: $KEY")
+code -X DELETE "${H[@]}" $API/nodes/box1 >/dev/null
+code -X POST "${H[@]}" -d '{"name":"fake1","ip":"127.0.0.1","port":9200}' $API/register >/dev/null
+
+wait_until() { local i; for i in $(seq 1 45); do "$@" && return 0; sleep 1; done; return 1; }
+node_status() { curl -s "${H[@]}" $API/nodes | jq -r '.[] | select(.name=="fake1") | .status'; }
+rem() { curl -s "${H[@]}" "$API/remediations" | jq -r "[.items[] | select(.runbook==\"$1\" and .node==\"fake1\")][0] | $2"; }
+is_up()        { [ "$(node_status)" = "UP" ]; }
+is_down()      { [ "$(node_status)" = "DOWN" ]; }
+healed()       { [ "$(rem restart-exporter .state)" = "succeeded" ]; }
+has_recovery() { [ "$(rem restart-exporter '.recovery_seconds != null')" = "true" ]; }
+
+wait_until is_up;  check "fake node comes UP" "$(node_status)" "UP"
+
+pkill -f "^python3 -m http.server 9200"
+wait_until is_down;      check "killed exporter detected as DOWN" "$(node_status)" "DOWN"
+wait_until healed;       check "NodeDown auto-remediated by runbook" "$(rem restart-exporter .state)" "succeeded"
+check "remediation came from the health monitor" "$(rem restart-exporter .source)" "health-monitor"
+wait_until is_up;        check "node back UP after self-heal" "$(node_status)" "UP"
+wait_until has_recovery; check "time-to-recovery measured" "$(rem restart-exporter '.recovery_seconds > 0')" "true"
+echo "      (recovered in $(rem restart-exporter .recovery_seconds)s)"
+check "recovery exported as a metric" "$(curl -s $API/metrics | grep -c '^fleet_recovery_seconds_count 1')" "1"
+check "remediation is in the audit log" \
+  "$(grep -c '"action":"remediation:restart-exporter"' /proj/controller/data/audit.log | awk '{print ($1>=2)}')" "1"
+
+# --- Alertmanager webhook ---
+AM='{"version":"4","status":"firing","alerts":[
+  {"status":"firing","labels":{"alertname":"DiskAlmostFull","instance":"127.0.0.1:9200"}},
+  {"status":"firing","labels":{"alertname":"HighCpuUsage","node":"fake1"}},
+  {"status":"firing","labels":{"alertname":"NodeDown","instance":"10.9.9.9:9100"}}]}'
+check "webhook without auth -> 401"   "$(code -X POST -d "$AM" $API/alerts/webhook)" "401"
+check "webhook with Bearer key -> 200" "$(code -X POST -H "Authorization: Bearer $KEY" -d "$AM" $API/alerts/webhook)" "200"
+check "webhook created 2 remediations" "$(jq '.created | length' /tmp/body)" "2"
+check "alert for unknown instance ignored" "$(jq '.ignored | length' /tmp/body)" "1"
+check "bad webhook payload -> 400" "$(code -X POST "${H[@]}" -d '{"nope":1}' $API/alerts/webhook)" "400"
+
+DISK_ID=$(rem clean-disk .id)
+check "approve-mode runbook waits"  "$(rem clean-disk .state)" "pending_approval"
+check "dry-run runbook only records" "$(rem cpu-diagnostics .state)" "dry_run"
+check "approve -> 200" "$(code -X POST "${H[@]}" $API/remediations/$DISK_ID/approve)" "200"
+disk_done() { [ "$(rem clean-disk .state)" = "succeeded" ]; }
+wait_until disk_done; check "approved runbook ran" "$(rem clean-disk .output)" "cleaned fake1"
+check "approve twice -> 409"   "$(code -X POST "${H[@]}" $API/remediations/$DISK_ID/approve)" "409"
+check "approve unknown -> 404" "$(code -X POST "${H[@]}" $API/remediations/r-999999/approve)" "404"
+code -X POST "${H[@]}" -d "$AM" $API/alerts/webhook >/dev/null   # same alerts again
+check "re-fired alert blocked by cooldown" "$(rem clean-disk .state)" "skipped"
+check "skip reason recorded" "$(rem clean-disk '.reason | startswith("cooldown")')" "true"
+check "/runbooks lists 3" "$(curl -s "${H[@]}" $API/runbooks | jq '.runbooks | length')" "3"
+check "per-runbook metric" \
+  "$(curl -s $API/metrics | grep -c 'fleet_remediations_total{runbook="clean-disk",result="succeeded"} 1')" "1"
+
+kill -TERM $CPID; wait $CPID; check "clean shutdown with self-healing running" "$?" "0"
+pkill -f "http.server" 2>/dev/null
+
 echo "----"; echo "passed=$PASS failed=$FAIL"
-[ $FAIL -eq 0 ] || { echo "--- controller log ---"; tail -40 /tmp/ctrl.log; exit 1; }
+[ $FAIL -eq 0 ] || { echo "--- controller log ---"; tail -40 /tmp/ctrl.log; echo "--- self-healing controller log ---"; tail -40 /tmp/ctrl2.log; exit 1; }

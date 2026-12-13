@@ -50,15 +50,15 @@ jobs:
         run: make ${{ matrix.target }}
 
   security-smoke:
-    name: End-to-end security checks
+    name: End-to-end (security + self-healing)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Build, start sshd + controller, run 31 checks
+      - name: Build, start sshd + controller, run 56 checks (security + live self-heal)
         run: docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 bash /src/tests/security_smoke.sh
 
   config-lint:
-    name: Prometheus config + alert rules
+    name: Prometheus + Alertmanager config
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -66,3 +66,4 @@ jobs:
         run: |
           docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint promtool prom/prometheus:v2.53.1 check rules /m/alerts.yml
           docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint promtool prom/prometheus:v2.53.1 check config /m/prometheus.yml
+          docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint amtool prom/alertmanager:v0.27.0 check-config /m/alertmanager.yml

@@ -14,6 +14,18 @@ void MetricsRegistry::set_nodes(int total, int up) {
     nodes_up_.store(up, std::memory_order_relaxed);
 }
 
+void MetricsRegistry::record_remediation(const std::string& runbook, const std::string& result) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++remediations_[{runbook, result}];
+}
+
+void MetricsRegistry::observe_recovery(double seconds) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    recovery_sum_ += seconds;
+    ++recovery_count_;
+    recovery_last_ = seconds;
+}
+
 std::string MetricsRegistry::render() const {
     std::ostringstream out;
 
@@ -31,7 +43,27 @@ std::string MetricsRegistry::render() const {
 
     out << "# HELP fleet_http_requests_total Total HTTP requests handled since startup\n";
     out << "# TYPE fleet_http_requests_total counter\n";
-    out << "fleet_http_requests_total " << http_requests_.load(std::memory_order_relaxed) << "\n";
+    out << "fleet_http_requests_total " << http_requests_.load(std::memory_order_relaxed) << "\n\n";
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Runbook names and results come from a fixed, validated charset
+    // ([A-Za-z0-9_-]), so they need no label escaping.
+    out << "# HELP fleet_remediations_total Self-healing remediations by runbook and result\n";
+    out << "# TYPE fleet_remediations_total counter\n";
+    for (const auto& [key, count] : remediations_) {
+        out << "fleet_remediations_total{runbook=\"" << key.first << "\",result=\""
+            << key.second << "\"} " << count << "\n";
+    }
+    out << "\n";
+
+    out << "# HELP fleet_recovery_seconds Time from alert to healthy again, for incidents fixed by self-healing\n";
+    out << "# TYPE fleet_recovery_seconds summary\n";
+    out << "fleet_recovery_seconds_sum " << recovery_sum_ << "\n";
+    out << "fleet_recovery_seconds_count " << recovery_count_ << "\n\n";
+
+    out << "# HELP fleet_last_recovery_seconds Time to recovery of the most recent self-healed incident\n";
+    out << "# TYPE fleet_last_recovery_seconds gauge\n";
+    out << "fleet_last_recovery_seconds " << recovery_last_ << "\n";
 
     return out.str();
 }

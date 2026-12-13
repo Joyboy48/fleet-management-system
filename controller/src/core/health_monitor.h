@@ -31,6 +31,9 @@ public:
     // Called after every cycle with the fresh counts (e.g. to update metrics).
     void on_cycle(std::function<void(const NodeRegistry::Counts&)> cb);
 
+    // Called once per UP/DOWN change (e.g. to trigger self-healing).
+    void on_transition(std::function<void(const NodeRegistry::Transition&)> cb);
+
     void start();
     void stop();      // wakes the loop immediately and joins the thread
 
@@ -45,6 +48,7 @@ private:
     std::chrono::milliseconds interval_;
     size_t                    max_parallel_;
     std::function<void(const NodeRegistry::Counts&)> on_cycle_;
+    std::function<void(const NodeRegistry::Transition&)> on_transition_;
 
     std::thread             thread_;
     std::mutex              mutex_;

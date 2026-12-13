@@ -27,6 +27,20 @@ groups:
           description: >
             CPU usage on {{ $labels.instance }} has been above 85% for 2 minutes.
 
+      # ── Disk Almost Full (self-healing: clean-disk runbook) ──────────────────
+      - alert: DiskAlmostFull
+        expr: >
+          (1 - node_filesystem_avail_bytes{mountpoint="/",fstype!~"tmpfs|overlay"}
+             / node_filesystem_size_bytes{mountpoint="/",fstype!~"tmpfs|overlay"}) * 100 > 90
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Disk above 90% on {{ $labels.instance }}"
+          description: >
+            The root filesystem on {{ $labels.instance }} is more than 90% full.
+            The fleet controller's clean-disk runbook can free space (needs approval).
+
       # ── Fleet Controller Unreachable ─────────────────────────────────────────
       - alert: FleetControllerDown
         expr: up{job="fleet_controller"} == 0

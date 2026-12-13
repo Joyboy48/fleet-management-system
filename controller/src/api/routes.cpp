@@ -1,8 +1,10 @@
 #include "api/routes.h"
 
+#include "api/alert_webhook.h"
 #include "api/auth_guard.h"
 #include "app/config.h"
 #include "core/node_registry.h"
+#include "core/remediation_engine.h"
 #include "core/validation.h"
 #include "infra/audit_logger.h"
 #include "infra/metrics.h"
@@ -12,7 +14,11 @@
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <chrono>
+#include <ctime>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 
 using json = nlohmann::json;
@@ -62,8 +68,18 @@ std::string check_ssh_fields(const Config& cfg, const std::string& user,
     return "";
 }
 
+// The key comes from X-API-Key, or from "Authorization: Bearer <key>"
+// (Alertmanager can send the latter, but not custom headers).
+std::string presented_key(const httplib::Request& req) {
+    std::string key = req.get_header_value("X-API-Key");
+    if (!key.empty()) return key;
+    const std::string auth = req.get_header_value("Authorization");
+    const std::string prefix = "Bearer ";
+    return auth.compare(0, prefix.size(), prefix) == 0 ? auth.substr(prefix.size()) : "";
+}
+
 bool authorize(AppContext& ctx, const httplib::Request& req, httplib::Response& res) {
-    switch (ctx.auth.check(req.get_header_value("X-API-Key"), req.remote_addr)) {
+    switch (ctx.auth.check(presented_key(req), req.remote_addr)) {
         case AuthGuard::Decision::Allowed:
             return true;
         case AuthGuard::Decision::LockedOut:
@@ -259,6 +275,138 @@ void handle_delete_node(AppContext& ctx, const httplib::Request& req, httplib::R
     res.set_content(dump(resp), "application/json");
 }
 
+// ── Self-healing ───────────────────────────────────────────────────────────
+
+std::string iso8601(const std::chrono::system_clock::time_point& tp) {
+    std::time_t t = std::chrono::system_clock::to_time_t(tp);
+    struct tm tm_buf{};
+    gmtime_r(&t, &tm_buf);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_buf);
+    return buf;
+}
+
+json to_json(const Remediation& r) {
+    auto opt_time = [](const std::optional<Remediation::TimePoint>& t) {
+        return t ? json(iso8601(*t)) : json(nullptr);
+    };
+    json j = {
+        {"id", r.id},
+        {"runbook", r.runbook},
+        {"alert", r.alert},
+        {"node", r.node},
+        {"source", r.source},
+        {"mode", to_string(r.mode)},
+        {"state", to_string(r.state)},
+        {"action", r.action},
+        {"reason", r.reason},
+        {"decided_by", r.decided_by},
+        {"created_at", iso8601(r.created_at)},
+        {"started_at", opt_time(r.started_at)},
+        {"finished_at", opt_time(r.finished_at)},
+        {"recovered_at", opt_time(r.recovered_at)},
+        {"recovery_seconds", r.recovery_seconds ? json(*r.recovery_seconds) : json(nullptr)},
+        {"exit_status", r.exit_status},
+        {"output", r.output},
+    };
+    return j;
+}
+
+// POST /alerts/webhook: Alertmanager notifications -> remediation signals.
+// Always answers 200 for a well-formed payload (even if every alert is
+// ignored); otherwise Alertmanager would keep retrying.
+void handle_alert_webhook(AppContext& ctx, const httplib::Request& req, httplib::Response& res) {
+    std::vector<AlertNotice> notices;
+    try {
+        notices = parse_alertmanager_payload(json::parse(req.body));
+    } catch (const std::invalid_argument& e) {
+        return json_error(res, 400, e.what());
+    }
+
+    json created = json::array(), ignored = json::array();
+    int resolved = 0;
+    for (const auto& n : notices) {
+        // Prefer an explicit `node` label; fall back to matching `instance` (ip:port).
+        std::optional<Node> node;
+        if (!n.node.empty()) node = ctx.registry.find(n.node);
+        if (!node && !n.instance.empty()) node = ctx.registry.find_by_endpoint(n.instance);
+        if (!node) {
+            ignored.push_back({{"alert", n.alertname}, {"instance", n.instance},
+                               {"reason", "no registered node matches this alert"}});
+            continue;
+        }
+        auto outcome = ctx.remediation.handle({n.alertname, node->name, n.firing, "alertmanager", n.summary});
+        switch (outcome.kind) {
+            case RemediationEngine::Outcome::Kind::Created:  created.push_back(outcome.remediation_id); break;
+            case RemediationEngine::Outcome::Kind::Resolved: ++resolved; break;
+            case RemediationEngine::Outcome::Kind::Ignored:
+                ignored.push_back({{"alert", n.alertname}, {"node", node->name}, {"reason", outcome.reason}});
+                break;
+        }
+    }
+    res.set_content(dump(json{{"received", notices.size()}, {"created", created},
+                              {"resolved", resolved}, {"ignored", ignored}}),
+                    "application/json");
+}
+
+// GET /remediations?limit=N
+void handle_list_remediations(AppContext& ctx, const httplib::Request& req, httplib::Response& res) {
+    size_t limit = 50;
+    if (req.has_param("limit")) {
+        try {
+            limit = std::clamp<size_t>(std::stoul(req.get_param_value("limit")), 1, RemediationEngine::kMaxHistory);
+        } catch (...) {
+            return json_error(res, 400, "limit must be a positive integer");
+        }
+    }
+    auto s = ctx.remediation.summary();
+    json items = json::array();
+    for (const auto& r : ctx.remediation.recent(limit)) items.push_back(to_json(r));
+    json summary = {
+        {"total", s.total}, {"succeeded", s.succeeded}, {"failed", s.failed},
+        {"pending_approval", s.pending_approval}, {"skipped", s.skipped},
+        {"dry_run", s.dry_run}, {"rejected", s.rejected}, {"recoveries", s.recoveries},
+        {"avg_recovery_seconds", s.avg_recovery_seconds},
+        {"last_recovery_seconds", s.last_recovery_seconds},
+    };
+    res.set_content(dump(json{{"summary", summary}, {"items", items}}), "application/json");
+}
+
+// POST /remediations/:id/approve  |  /reject
+void handle_decision(AppContext& ctx, const httplib::Request& req, httplib::Response& res, bool approve) {
+    const std::string id = req.matches[1];
+    std::string reason;
+    if (!approve && !req.body.empty()) reason = json::parse(req.body).value("reason", "");
+
+    auto d = approve ? ctx.remediation.approve(id, ctx.auth.actor_id())
+                     : ctx.remediation.reject(id, ctx.auth.actor_id(), reason.substr(0, 200));
+    switch (d) {
+        case RemediationEngine::Decision::NotFound:   return json_error(res, 404, "remediation not found");
+        case RemediationEngine::Decision::NotPending: return json_error(res, 409, "remediation is not waiting for approval");
+        case RemediationEngine::Decision::Ok:         break;
+    }
+    res.set_content(dump(to_json(*ctx.remediation.get(id))), "application/json");
+}
+
+// GET /runbooks
+void handle_list_runbooks(AppContext& ctx, const httplib::Request&, httplib::Response& res) {
+    json out = json::array();
+    for (const auto& rb : ctx.remediation.runbooks().runbooks) {
+        json j = {
+            {"name", rb.name}, {"alert", rb.alert}, {"description", rb.description},
+            {"mode", to_string(rb.mode)}, {"executor", to_string(rb.executor)},
+            {"timeout_seconds", rb.timeout_sec}, {"cooldown_seconds", rb.cooldown_sec},
+            {"max_attempts_per_hour", rb.max_attempts_per_hour},
+        };
+        if (rb.executor == ExecutorKind::Local) j["argv"] = rb.argv;
+        else { j["command"] = rb.command; j["ssh_user"] = rb.ssh_user; }
+        out.push_back(j);
+    }
+    res.set_content(dump(json{{"global_max_per_hour", ctx.remediation.runbooks().global_max_per_hour},
+                              {"runbooks", out}}, 2),
+                    "application/json");
+}
+
 } // namespace
 
 void register_routes(httplib::Server& server, AppContext& ctx) {
@@ -281,6 +429,18 @@ void register_routes(httplib::Server& server, AppContext& ctx) {
     server.Get("/audit", protect(ctx, [&ctx](auto&, auto& res) {
         res.set_content(ctx.audit.get_entries(50), "application/json");
     }));
+
+    // Self-healing
+    server.Post("/alerts/webhook",
+                protect(ctx, [&ctx](auto& req, auto& res) { handle_alert_webhook(ctx, req, res); }));
+    server.Get("/remediations",
+               protect(ctx, [&ctx](auto& req, auto& res) { handle_list_remediations(ctx, req, res); }));
+    server.Post(R"(/remediations/([A-Za-z0-9-]+)/approve)",
+                protect(ctx, [&ctx](auto& req, auto& res) { handle_decision(ctx, req, res, true); }));
+    server.Post(R"(/remediations/([A-Za-z0-9-]+)/reject)",
+                protect(ctx, [&ctx](auto& req, auto& res) { handle_decision(ctx, req, res, false); }));
+    server.Get("/runbooks",
+               protect(ctx, [&ctx](auto& req, auto& res) { handle_list_runbooks(ctx, req, res); }));
 
     // Public: Prometheus scrapes this; counters only, no secrets.
     server.Get("/metrics", [&ctx](const httplib::Request&, httplib::Response& res) {

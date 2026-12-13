@@ -276,6 +276,79 @@
       color: var(--muted);
     }
 
+    /* ── Self-Healing ─────────────────────────────────────────────────────── */
+    #heal-section {
+      grid-column: 1 / -1;
+    }
+
+    .heal-stats {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .stat-tile {
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+    }
+
+    .stat-label {
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: .5px;
+    }
+
+    .stat-value {
+      font-size: 22px;
+      font-weight: 700;
+      margin-top: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .heal-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    .heal-table th {
+      text-align: left;
+      color: var(--muted);
+      font-weight: 500;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .heal-table td {
+      padding: 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    .heal-table code {
+      font-family: 'Fira Code', monospace;
+      font-size: 11px;
+      color: var(--muted);
+      word-break: break-all;
+    }
+
+    .heal-actions button {
+      width: auto;
+      padding: 4px 10px;
+      font-size: 11px;
+      margin-right: 4px;
+    }
+
+    .state-succeeded { background: var(--green-bg); color: var(--green); }
+    .state-failed, .state-rejected { background: var(--red-bg); color: var(--red); }
+    .state-pending_approval { background: var(--yellow-bg); color: var(--yellow); }
+    .state-queued, .state-running { background: var(--accent-glow); color: var(--accent); }
+    .state-dry_run, .state-skipped { background: var(--surface2); color: var(--muted); }
+
     /* ── Forms ────────────────────────────────────────────────────────────── */
     .form-group {
       margin-bottom: 14px;
@@ -660,6 +733,7 @@
     </div>
     <nav class="nav-links">
       <a href="#fleet-section">Fleet Status</a>
+      <a href="#heal-section">Self-Healing</a>
       <a href="#ssh-section">SSH</a>
       <a href="#register-section">Register</a>
       <a href="#grafana-section">Grafana</a>
@@ -693,6 +767,37 @@
         <div class="fleet-grid" id="fleet-grid">
           <span class="loading">Connecting to Fleet Controller…</span>
         </div>
+      </div>
+    </section>
+
+    <!-- ── Self-Healing ───────────────────────────────────────────────────────── -->
+    <section class="card" id="heal-section">
+      <div class="card-header">
+        <div class="card-title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21l7.8-7.5 1-1.1a5.5 5.5 0 0 0 0-7.8z" />
+            <polyline points="3 12 8 12 10 8 14 16 16 12 21 12" />
+          </svg>
+          Self-Healing
+        </div>
+        <span class="section-badge">GET /remediations</span>
+      </div>
+      <div class="card-body">
+        <div class="heal-stats">
+          <div class="stat-tile"><div class="stat-label">Auto-fixed</div><div class="stat-value" id="stat-fixed">–</div></div>
+          <div class="stat-tile"><div class="stat-label">Awaiting approval</div><div class="stat-value" id="stat-pending">–</div></div>
+          <div class="stat-tile"><div class="stat-label">Failed / blocked</div><div class="stat-value" id="stat-failed">–</div></div>
+          <div class="stat-tile"><div class="stat-label">Time to recovery (last · avg)</div><div class="stat-value" id="stat-mttr">–</div></div>
+        </div>
+        <table class="heal-table">
+          <thead>
+            <tr><th>When</th><th>Node</th><th>Alert → Runbook</th><th>State</th><th>Action / Reason</th><th></th></tr>
+          </thead>
+          <tbody id="heal-rows">
+            <tr><td colspan="6" class="loading">No remediations yet. Stop a node to see one: <code>docker stop node2</code></td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
@@ -1024,6 +1129,54 @@
       }
     }
 
+    // ── Self-healing ──────────────────────────────────────────────────────────
+    function fmtSeconds(s) {
+      if (s === null || s === undefined || s === 0) return '–';
+      return s < 60 ? `${s.toFixed(1)}s` : `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
+    }
+
+    async function fetchRemediations() {
+      try {
+        const res = await apiFetch('/remediations?limit=15', { signal: AbortSignal.timeout(4000) });
+        if (!res.ok) return;
+        const { summary, items } = await res.json();
+
+        document.getElementById('stat-fixed').textContent = summary.succeeded;
+        document.getElementById('stat-pending').textContent = summary.pending_approval;
+        document.getElementById('stat-pending').style.color = summary.pending_approval ? 'var(--yellow)' : '';
+        document.getElementById('stat-failed').textContent = summary.failed + summary.skipped;
+        document.getElementById('stat-mttr').textContent = summary.recoveries
+          ? `${fmtSeconds(summary.last_recovery_seconds)} · ${fmtSeconds(summary.avg_recovery_seconds)}`
+          : '–';
+
+        if (!items.length) return;
+        document.getElementById('heal-rows').innerHTML = items.map(r => {
+          const when = new Date(r.created_at).toLocaleTimeString('en-IN', { hour12: false });
+          const recovered = r.recovery_seconds ? `<br><span style="color:var(--green)">recovered in ${fmtSeconds(r.recovery_seconds)}</span>` : '';
+          const detail = r.reason ? `${escHtml(r.reason)}<br><code>${escHtml(r.action)}</code>` : `<code>${escHtml(r.action)}</code>`;
+          const buttons = r.state === 'pending_approval'
+            ? `<button onclick="decide('${escHtml(r.id)}', 'approve')">Approve</button><button class="btn-danger" onclick="decide('${escHtml(r.id)}', 'reject')">Reject</button>`
+            : '';
+          return `<tr>
+            <td>${when}<br><code>${escHtml(r.id)}</code></td>
+            <td>${escHtml(r.node)}<br><code>${escHtml(r.source)}</code></td>
+            <td>${escHtml(r.alert)} → ${escHtml(r.runbook)}<br><code>${escHtml(r.mode)}</code></td>
+            <td><span class="badge state-${escHtml(r.state)}">${escHtml(r.state.replace('_', ' '))}</span>${recovered}</td>
+            <td>${detail}</td>
+            <td class="heal-actions">${buttons}</td>
+          </tr>`;
+        }).join('');
+      } catch (_) { /* controller unreachable: fetchNodes already shows it */ }
+    }
+
+    async function decide(id, action) {
+      const res = await apiFetch(`/remediations/${encodeURIComponent(id)}/${action}`, { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) toast(action === 'approve' ? `Approved ${id}: running now` : `Rejected ${id}`);
+      else toast(data.error || `Failed (HTTP ${res.status})`, 'error');
+      fetchRemediations();
+    }
+
     function startCountdown() {
       clearInterval(countdownTimer);
       countdown = 5;
@@ -1033,12 +1186,13 @@
         el.textContent = `Auto-refresh in ${countdown}s`;
         if (countdown <= 0) {
           clearInterval(countdownTimer);
-          fetchNodes().then(() => startCountdown());
+          Promise.all([fetchNodes(), fetchRemediations()]).then(() => startCountdown());
         }
       }, 1000);
     }
 
     fetchNodes();
+    fetchRemediations();
     startCountdown();
 
     // ── SSH Command ────────────────────────────────────────────────────────────

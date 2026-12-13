@@ -40,6 +40,10 @@ void HealthMonitor::on_cycle(std::function<void(const NodeRegistry::Counts&)> cb
     on_cycle_ = std::move(cb);
 }
 
+void HealthMonitor::on_transition(std::function<void(const NodeRegistry::Transition&)> cb) {
+    on_transition_ = std::move(cb);
+}
+
 void HealthMonitor::start() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (thread_.joinable()) return;
@@ -91,6 +95,7 @@ std::vector<NodeRegistry::Transition> HealthMonitor::run_once() {
     for (const auto& t : transitions) {
         std::cout << timestamp() << " [HEALTH] " << t.name << ": "
                   << to_string(t.from) << " -> " << to_string(t.to) << "\n";
+        if (on_transition_) on_transition_(t);
     }
     if (on_cycle_) on_cycle_(registry_.counts());
     return transitions;

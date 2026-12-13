@@ -48,12 +48,17 @@ The controller is split into layers. Dependencies only point downwards:
 | | `routes` | HTTP handlers. Validates input, calls core and infra, writes audit events. Gets its dependencies through `AppContext`, not globals. |
 | `core/` | `node`, `validation` | Node model (`NodeStatus` enum) and input validators. |
 | | `node_registry` | Thread-safe in-memory node set, written through to `NodeStore`. Allocates ports per host. |
-| | `health_monitor` | Probes nodes in parallel (bounded) on its own thread. Stoppable, with an injectable probe for tests. |
+| | `health_monitor` | Probes nodes in parallel (bounded) on its own thread. Stoppable, with an injectable probe for tests. Reports UP/DOWN transitions. |
+| | `runbook` | Runbook model, `{{node}}`/`{{ip}}`/`{{port}}` templating. |
+| | `remediation_engine` | Turns signals into remediations: matches runbooks, enforces guardrails, applies modes (auto / approve / dry-run), runs actions on a worker thread and measures time to recovery. The clock and executor are injectable for tests. |
 | `infra/` | `node_store` | SQLite persistence with versioned migrations (`PRAGMA user_version`). |
 | | `ssh_executor` | libssh with host key verification, key auth, timeouts, exit codes and output caps. |
 | | `prometheus_targets` | Atomic, serialised updates to Prometheus' `file_sd` file. |
 | | `audit_logger` | Append-only JSON-lines audit trail. |
 | | `metrics` | Prometheus text-format counters and gauges. |
+| | `runbook_loader` | Validates and loads `config/runbooks.json`. Fails fast on any error. |
+| | `action_executor` | Runs runbook actions: local via `fork`/`execvp` (no shell, own process group, timeout kills the group), or over SSH. |
+| `api/` | `alert_webhook` | Parses Alertmanager webhook payloads. |
 
 ---
 
@@ -78,12 +83,39 @@ The controller is split into layers. Dependencies only point downwards:
 
 ---
 
+## Self-Healing Flow
+
+```
+HealthMonitor ──(UP→DOWN)──────────┐
+                                   ├─▶ RemediationEngine::handle(Signal)
+Alertmanager ──POST /alerts/webhook┘         │
+                                             ├─ no runbook / unknown node ──▶ ignored
+                                             ├─ already active for node  ──▶ ignored (dedupe)
+                                             ├─ guardrail tripped        ──▶ SKIPPED (reason recorded)
+                                             ├─ dry-run                  ──▶ DRY_RUN
+                                             ├─ approve                  ──▶ PENDING_APPROVAL ──approve──▶ QUEUED
+                                             └─ auto                     ──▶ QUEUED
+                                                                               │ worker thread
+                                                                               ▼
+                                                              RUNNING ──▶ SUCCEEDED | FAILED
+                                                                               │
+HealthMonitor (DOWN→UP) / Alertmanager "resolved" ──▶ incident closed, recovery_seconds recorded
+```
+
+- **The incident clock starts at the first signal** and is kept if the alert fires again after a failed fix. Recovery time therefore covers the whole incident, not just the last attempt.
+- **Guardrails** are checked when a signal arrives, in this order: max attempts per hour for the node, global circuit breaker, cooldown.
+- A recovery only counts towards `fleet_recovery_seconds` if a remediation actually **succeeded**. A node that came back by itself doesn't count as self-healed.
+- **Local actions:** the child resets its signal mask and its SIGPIPE handling before `exec`. The controller blocks SIGTERM and ignores SIGPIPE, and the child would otherwise inherit both.
+
+---
+
 ## Concurrency
 
 | Thread | What it does |
 |---|---|
 | main | Runs `httplib::Server::listen`, which uses a worker pool for requests |
 | health monitor | One probe cycle every 5s. Probes run on short-lived `std::async` tasks, at most 16 at a time. |
+| remediation worker | Runs queued remediations one at a time, outside the engine lock |
 | signal | `SIGINT`/`SIGTERM` are blocked in every thread. This thread `sigwait`s for them and stops the server, so nothing runs inside an async signal handler. |
 
 Shared state and how it's protected:
@@ -98,4 +130,4 @@ Every unit test also runs under ThreadSanitizer in CI. It already caught one rea
 
 ## Shutdown
 
-`SIGTERM` → the signal thread calls `server.stop()` → `listen()` returns → `HealthMonitor::stop()` wakes the monitor's sleep and joins it → the destructors close SQLite. Exit code 0.
+`SIGTERM` → the signal thread calls `server.stop()` → `listen()` returns → `HealthMonitor::stop()` wakes the monitor's sleep and joins it → `RemediationEngine::stop()` joins the worker → the destructors close SQLite. Exit code 0.
