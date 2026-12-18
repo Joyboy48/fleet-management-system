@@ -1,0 +1,29 @@
+#!/bin/bash
+# Start node_exporter if it isn't running. Safe to call repeatedly: this is
+# what the controller's restart-exporter runbook runs over SSH.
+set -eu
+
+if pgrep -x node_exporter >/dev/null; then
+    echo "node_exporter already running (pid $(pgrep -x node_exporter))"
+    exit 0
+fi
+
+# Fully detached (own session, no inherited fds) so the SSH session that ran
+# this can close straight away.
+setsid -f node_exporter --web.listen-address=:9100 \
+    --no-collector.hwmon --no-collector.thermal_zone \
+    </dev/null >>/tmp/node_exporter.log 2>&1
+
+# Report success only once it actually serves metrics.
+i=0
+while [ $i -lt 50 ]; do
+    if pgrep -x node_exporter >/dev/null && (exec 3<>/dev/tcp/127.0.0.1/9100) 2>/dev/null; then
+        echo "node_exporter started (pid $(pgrep -x node_exporter))"
+        exit 0
+    fi
+    i=$((i + 1))
+    sleep 0.1
+done
+echo "node_exporter failed to start; last log lines:" >&2
+tail -n 5 /tmp/node_exporter.log >&2
+exit 1

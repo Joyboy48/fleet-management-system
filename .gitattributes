@@ -4,3 +4,5 @@
 *.sh text eol=lf
 Makefile text eol=lf
 *.db binary
+# Everything that ends up inside a Linux container: scripts, sshd_config, configs.
+deploy/** text eol=lf

@@ -1,0 +1,193 @@
+# One-command demo: a controller, five nodes and the monitoring stack.
+#
+#   docker compose up -d --build        start (about 2 minutes the first time)
+#   docker compose run --rm bench       kill exporters, measure self-healing
+#   docker compose down                 stop (add -v to also forget keys and data)
+#
+# Everything listens on 127.0.0.1 only. Port 8000 taken? FLEET_HTTP_PORT=8080 docker compose up -d
+# See docs/demo.md.
+
+name: fleet
+
+x-node: &node
+  build:
+    context: .
+    dockerfile: deploy/node.Dockerfile
+  image: fleet-node:dev
+  init: true
+  # A crashed exporter stays crashed: fixing it is the controller's job.
+  restart: unless-stopped
+  depends_on:
+    init:
+      condition: service_completed_successfully
+  networks: [fleet]
+  # Each node mounts only its own subfolder of node-keys (see below), so a
+  # compromised node can't read another node's host key and impersonate it.
+
+x-controller-image: &controller-image
+  build:
+    context: .
+    dockerfile: deploy/controller.Dockerfile
+  image: fleet-controller:dev
+
+x-nodes: &nodes-env
+  FLEET_NODES: "node1 node2 node3 node4 node5"
+
+services:
+  # Generates the API key, SSH keys and known_hosts once, then exits.
+  init:
+    <<: *controller-image
+    user: root
+    entrypoint: ["fleet-init"]
+    environment: *nodes-env
+    network_mode: none
+    volumes:
+      - controller-keys:/secrets/controller
+      - node-keys:/secrets/nodes
+      - alertmanager-secret:/secrets/alertmanager
+      - controller-data:/data
+      - targets:/targets
+
+  controller:
+    <<: *controller-image
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      FLEET_BIND_ADDR: 0.0.0.0
+      FLEET_API_KEY_FILE: /secrets/api_key
+      FLEET_SSH_KEY: /secrets/fleet_id
+      FLEET_SSH_KNOWN_HOSTS: /secrets/known_hosts
+      FLEET_SSH_HOST_KEY_POLICY: strict        # host keys are pre-provisioned: no trust-on-first-use
+      FLEET_RUNBOOKS: /app/deploy/runbooks.json
+      FLEET_HEALTH_INTERVAL: "2"
+      FLEET_CORS_ORIGIN: http://localhost:${FLEET_HTTP_PORT:-8000}
+    volumes:
+      - controller-keys:/secrets:ro
+      - controller-data:/app/controller/data
+      - targets:/app/monitoring
+    ports: ["127.0.0.1:${FLEET_HTTP_PORT:-8000}:8000"]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    networks: [fleet]
+
+  # Registers the nodes with the controller, then exits.
+  seed:
+    <<: *controller-image
+    entrypoint: ["fleet-seed"]
+    environment:
+      <<: *nodes-env
+      FLEET_API_KEY_FILE: /secrets/api_key
+    depends_on:
+      controller:
+        condition: service_healthy
+    volumes:
+      - controller-keys:/secrets:ro
+    networks: [fleet]
+
+  node1:
+    <<: *node
+    hostname: node1
+    environment: { NODE_NAME: node1 }
+    volumes:
+      - { type: volume, source: node-keys, target: /keys, read_only: true, volume: { subpath: node1 } }
+  node2:
+    <<: *node
+    hostname: node2
+    environment: { NODE_NAME: node2 }
+    volumes:
+      - { type: volume, source: node-keys, target: /keys, read_only: true, volume: { subpath: node2 } }
+  node3:
+    <<: *node
+    hostname: node3
+    environment: { NODE_NAME: node3 }
+    volumes:
+      - { type: volume, source: node-keys, target: /keys, read_only: true, volume: { subpath: node3 } }
+  node4:
+    <<: *node
+    hostname: node4
+    environment: { NODE_NAME: node4 }
+    volumes:
+      - { type: volume, source: node-keys, target: /keys, read_only: true, volume: { subpath: node4 } }
+  node5:
+    <<: *node
+    hostname: node5
+    environment: { NODE_NAME: node5 }
+    volumes:
+      - { type: volume, source: node-keys, target: /keys, read_only: true, volume: { subpath: node5 } }
+
+  prometheus:
+    image: prom/prometheus:v2.53.1
+    # Waiting for seed also tells Compose that seed is a one-shot job, so
+    # `up --wait` doesn't treat its normal exit as a failure.
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - targets:/etc/prometheus/fleet:ro
+    ports: ["127.0.0.1:9090:9090"]
+    restart: unless-stopped
+    networks: [fleet]
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    volumes:
+      - ./deploy/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-secret:/secrets:ro
+    ports: ["127.0.0.1:9093:9093"]
+    restart: unless-stopped
+    networks: [fleet]
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    depends_on: [prometheus]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_SECURITY_ALLOW_EMBEDDING: "true"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_DEFAULT_THEME: dark
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["127.0.0.1:3001:3000"]
+    restart: unless-stopped
+    networks: [fleet]
+
+  # Benchmark / chaos tool; only runs when asked: docker compose run --rm bench
+  bench:
+    <<: *controller-image
+    profiles: [tools]
+    entrypoint: ["fleet-bench"]
+    command: ["10"]
+    environment:
+      <<: *nodes-env
+      FLEET_API_KEY_FILE: /secrets/api_key
+      FLEET_SSH_KEY: /secrets/fleet_id
+      FLEET_SSH_KNOWN_HOSTS: /secrets/known_hosts
+    depends_on:
+      controller:
+        condition: service_healthy
+    volumes:
+      - controller-keys:/secrets:ro
+    networks: [fleet]
+
+networks:
+  fleet: {}
+
+volumes:
+  controller-keys: {}
+  node-keys: {}
+  alertmanager-secret: {}
+  controller-data: {}
+  targets: {}

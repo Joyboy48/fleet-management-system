@@ -1,0 +1,50 @@
+#!/bin/bash
+# One-shot setup for the demo stack (runs as root before anything else).
+# Idempotent: existing keys are kept, so restarts and rebuilds don't change
+# any identity and the controller can keep checking host keys strictly.
+#
+#   /secrets/controller     api_key, fleet_id (SSH client key), known_hosts
+#   /secrets/nodes/<node>   fleet_id.pub, ssh_host_ed25519_key (each node mounts only its own)
+#   /secrets/alertmanager   api_key (read by Alertmanager, which runs as nobody)
+set -euo pipefail
+
+NODES="${FLEET_NODES:?FLEET_NODES must list the node names}"
+C=/secrets/controller N=/secrets/nodes A=/secrets/alertmanager
+FLEET_UID=10001 NOBODY_UID=65534
+umask 077
+mkdir -p "$C" "$N" "$A"
+
+if [ ! -s "$C/api_key" ]; then
+    head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$C/api_key"
+    echo "[init] generated API key"
+fi
+if [ ! -s "$C/fleet_id" ]; then
+    ssh-keygen -q -t ed25519 -N '' -C fleet-controller -f "$C/fleet_id"
+    echo "[init] generated controller SSH key"
+fi
+
+# Per-node host keys, generated here so known_hosts can be written up front.
+: > "$C/known_hosts.tmp"
+for node in $NODES; do
+    d="$N/$node"
+    mkdir -p "$d"
+    if [ ! -s "$d/ssh_host_ed25519_key" ]; then
+        ssh-keygen -q -t ed25519 -N '' -C "$node" -f "$d/ssh_host_ed25519_key"
+        echo "[init] generated host key for $node"
+    fi
+    cp "$C/fleet_id.pub" "$d/fleet_id.pub"
+    chmod 755 "$d"; chmod 644 "$d/fleet_id.pub" "$d/ssh_host_ed25519_key.pub"
+    echo "$node $(cut -d' ' -f1,2 "$d/ssh_host_ed25519_key.pub")" >> "$C/known_hosts.tmp"
+done
+mv "$C/known_hosts.tmp" "$C/known_hosts"
+
+install -m 400 -o "$NOBODY_UID" -g "$NOBODY_UID" "$C/api_key" "$A/api_key"
+
+# Ownership: controller files belong to the controller user. Node host keys
+# stay root-only (node entrypoints run as root, then drop privileges).
+chown -R "$FLEET_UID:$FLEET_UID" "$C" /data /targets
+chmod 755 "$C" "$N" "$A" /data /targets
+chmod 600 "$C/api_key" "$C/fleet_id"
+chmod 644 "$C/fleet_id.pub" "$C/known_hosts"
+
+echo "[init] done: $(echo $NODES | wc -w) node(s)"

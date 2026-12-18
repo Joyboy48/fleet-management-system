@@ -2,8 +2,55 @@
 
 [![CI](https://github.com/Joyboy48/fleet-management-system/actions/workflows/ci.yml/badge.svg)](https://github.com/Joyboy48/fleet-management-system/actions/workflows/ci.yml)
 
-A centralized platform to monitor and manage multiple Linux nodes remotely,
-collecting and visualizing system metrics using Prometheus and Grafana.
+A fleet controller in C++ that monitors Linux nodes, runs commands on them over
+verified SSH, and **fixes failures by itself**. It detects the failure, runs a
+runbook, and measures how long recovery took. Prometheus, Alertmanager and
+Grafana are wired in.
+
+```
+$ docker compose run --rm bench
+run  node       detected      fixed      healthy  result
+1    node1           0.9        1.1          2.9  healed (r-000001)
+2    node2           0.8        1.1          2.9  healed (r-000002)
+3    node3           1.1        1.3          3.1  healed (r-000003)
+...
+Healed 10/10 without a human.
+MTTR (failure -> healthy): min 2.9s  p50 2.9s  p95 3.1s  max 3.1s  avg 3.0s
+```
+
+## Try it in 2 minutes
+
+All you need is Docker.
+
+```bash
+git clone https://github.com/Joyboy48/fleet-management-system && cd fleet-management-system
+docker compose up -d --build --wait          # controller, 5 nodes, Prometheus, Alertmanager, Grafana
+docker compose exec controller cat /secrets/api_key   # paste into the dashboard's 🔑 button
+```
+
+Open **http://localhost:8000**, then break something and watch the Self-Healing panel:
+
+```bash
+docker compose exec node2 pkill node_exporter   # one node
+docker compose run --rm bench                   # 10 timed failures across the fleet
+```
+
+| | URL |
+|---|---|
+| Dashboard + API | http://localhost:8000 |
+| Grafana | http://localhost:3001 (anonymous view; admin / admin) |
+| Prometheus | http://localhost:9090 |
+| Alertmanager | http://localhost:9093 |
+
+Port 8000 already in use? Run `FLEET_HTTP_PORT=8080 docker compose up -d --build --wait`. Stop with
+`docker compose down`, or add `-v` to also delete the keys and data. The walkthrough is in [docs/demo.md](docs/demo.md).
+
+**How the demo is secured:**
+- Every port is bound to `127.0.0.1`.
+- A one-time `init` container generates the API key and SSH keys, and pre-provisions each node's host key (each node can read only its own). The controller therefore checks host keys **strictly** (no trust-on-first-use).
+- Nodes accept key-only SSH for one unprivileged user.
+- The controller runs as a non-root user with a read-only filesystem and no Linux capabilities.
+- No container gets the Docker socket. Failures are injected and repaired over SSH.
 
 ---
 
@@ -19,7 +66,7 @@ collecting and visualizing system metrics using Prometheus and Grafana.
 
 ---
 
-## Quick Start
+## Running Without Docker Compose (bare metal)
 
 ### 1. Install dependencies
 ```bash
@@ -123,6 +170,7 @@ The controller can run commands on your machines, so it is locked down by defaul
 | Variable | Default | Purpose |
 |---|---|---|
 | `FLEET_API_KEY` | — (required) | Shared secret for the `X-API-Key` header. Generate with `openssl rand -hex 24`. |
+| `FLEET_API_KEY_FILE` | — | Read the key from a file instead (Docker/Kubernetes secrets), so it never shows up in `docker inspect`. |
 | `FLEET_BIND_ADDR` | `127.0.0.1` | Interface to listen on. |
 | `FLEET_PORT` | `8000` | HTTP port. |
 | `FLEET_CORS_ORIGIN` | `http://localhost:8000` | Allowed browser origin. |
@@ -131,6 +179,7 @@ The controller can run commands on your machines, so it is locked down by defaul
 | `FLEET_SSH_HOST_KEY_POLICY` | `strict` | `strict` = the key must already be known. `accept-new` = trust on first use (`start_system.sh` uses this for local demo nodes). |
 | `FLEET_ALLOW_SSH_PASSWORD` | off | Set to `1` to allow SSH password auth. |
 | `FLEET_SSH_TIMEOUT` | `30` | Seconds before an SSH command is aborted. |
+| `FLEET_HEALTH_INTERVAL` | `5` | Seconds between health checks (1–300). The compose demo uses `2`. |
 | `FLEET_ALLOW_NO_AUTH` | off | Set to `1` to run without an API key (**local development only**). |
 | `FLEET_RUNBOOKS` | `controller/config/runbooks.json` | Self-healing runbooks. If the default file is missing, self-healing is off. If this variable points to a missing file, or the file is invalid, startup stops. |
 
@@ -143,7 +192,7 @@ The controller builds with CMake. `make` in `controller/` is a thin wrapper arou
 ```bash
 cd controller
 make          # build ./controller
-make test     # 105 unit tests (GoogleTest)
+make test     # 108 unit tests (GoogleTest)
 make asan     # unit tests under AddressSanitizer + UndefinedBehaviorSanitizer
 make tsan     # unit tests under ThreadSanitizer
 ```
@@ -161,7 +210,8 @@ docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 bash /src/tests/security_smoke.sh
 | Build + unit tests | Compiles with `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror` and runs all unit tests |
 | Sanitizers | Unit tests under ASan+UBSan and under TSan |
 | End-to-end | `tests/security_smoke.sh`: security checks against a real SSH server, plus a live self-healing scenario |
-| Config lint | `promtool check config` / `check rules` on the Prometheus config and alerts |
+| Docker demo | `docker compose up --build --wait`, then the benchmark kills 5 exporters and every one must self-heal |
+| Config lint | `promtool`, `amtool` and `docker compose config` on every Prometheus, Alertmanager and compose file |
 
 See [docs/architecture.md](docs/architecture.md) for the module layout and threading model.
 
@@ -240,14 +290,23 @@ fleet-management-system/
 │   │   ├── main.cpp       wiring, signal handling
 │   │   ├── app/           config (FLEET_* environment)
 │   │   ├── api/           auth_guard, routes
-│   │   ├── core/          node, validation, node_registry, health_monitor
+│   │   ├── core/          node, validation, node_registry, health_monitor,
+│   │   │                  runbook, remediation_engine
 │   │   └── infra/         node_store (SQLite), ssh_executor, prometheus_targets,
-│   │                      audit_logger, metrics
+│   │                      audit_logger, metrics, runbook_loader, action_executor
+│   ├── config/        runbooks.json (self-healing)
 │   ├── tests/         GoogleTest unit tests
 │   ├── third_party/   httplib.h
 │   ├── data/          nodes.db, audit.log, .api_key  (runtime, git-ignored)
 │   ├── CMakeLists.txt
 │   └── Makefile       wrapper: make / test / asan / tsan
+├── docker-compose.yml   one-command demo
+├── deploy/              demo images and configs
+│   ├── controller.Dockerfile, node.Dockerfile
+│   ├── bin/             fleet-init (keys), fleet-seed (register), fleet-bench (benchmark)
+│   ├── node/            sshd_config, entrypoint, fleet-start-exporter
+│   ├── runbooks.json, prometheus.yml, alertmanager.yml
+│   └── grafana/provisioning/
 ├── .github/workflows/ci.yml
 ├── monitoring/
 │   ├── prometheus.yml

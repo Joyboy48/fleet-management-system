@@ -1,0 +1,24 @@
+# Alertmanager config for the docker-compose demo. Every alert goes to the
+# controller's self-healing webhook; the API key comes from a volume written
+# by the init service (never from this file or the environment).
+route:
+  receiver: fleet-controller
+  group_by: ["alertname", "instance"]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 1h
+
+receivers:
+  - name: fleet-controller
+    webhook_configs:
+      - url: "http://controller:8000/alerts/webhook"
+        send_resolved: true
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /secrets/api_key
+
+inhibit_rules:
+  - source_matchers: ['severity = "critical"']
+    target_matchers: ['severity = "warning"']
+    equal: ["instance"]

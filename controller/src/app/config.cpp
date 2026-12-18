@@ -1,5 +1,7 @@
 #include "app/config.h"
+#include <cctype>
 #include <cstdlib>
+#include <fstream>
 #include <string>
 
 static std::string env_or(const char* name, const std::string& fallback) {
@@ -29,6 +31,26 @@ bool load_config_from_env(Config& cfg, std::string& error) {
     cfg.cors_origin   = env_or("FLEET_CORS_ORIGIN", cfg.cors_origin);
     cfg.api_key       = env_or("FLEET_API_KEY", "");
     cfg.allow_no_auth = env_flag("FLEET_ALLOW_NO_AUTH");
+
+    // FLEET_API_KEY_FILE: read the key from a file (Docker/Kubernetes secrets),
+    // so it never appears in the environment or `docker inspect`.
+    const std::string key_file = env_or("FLEET_API_KEY_FILE", "");
+    if (!key_file.empty()) {
+        if (!cfg.api_key.empty()) {
+            error = "set only one of FLEET_API_KEY and FLEET_API_KEY_FILE";
+            return false;
+        }
+        std::ifstream in(key_file);
+        if (!in.is_open()) {
+            error = "FLEET_API_KEY_FILE cannot be read: " + key_file;
+            return false;
+        }
+        std::getline(in, cfg.api_key);
+        // Tolerate a trailing newline or CR from `echo` and editors.
+        while (!cfg.api_key.empty() && std::isspace(static_cast<unsigned char>(cfg.api_key.back()))) {
+            cfg.api_key.pop_back();
+        }
+    }
 
     std::string port = env_or("FLEET_PORT", "");
     if (!port.empty() && !parse_int(port, 1, 65535, cfg.port)) {
@@ -60,6 +82,12 @@ bool load_config_from_env(Config& cfg, std::string& error) {
     }
 
     cfg.runbooks_path = env_or("FLEET_RUNBOOKS", "");
+
+    std::string interval = env_or("FLEET_HEALTH_INTERVAL", "");
+    if (!interval.empty() && !parse_int(interval, 1, 300, cfg.health_interval_sec)) {
+        error = "FLEET_HEALTH_INTERVAL must be an integer number of seconds in 1-300";
+        return false;
+    }
 
     std::string timeout = env_or("FLEET_SSH_TIMEOUT", "");
     if (!timeout.empty() && !parse_int(timeout, 1, 3600, cfg.ssh_timeout_sec)) {

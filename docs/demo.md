@@ -1,132 +1,106 @@
 # Demo Guide
 
-## Step 1: Start the Fleet System
+Everything runs in Docker: the controller, five nodes, Prometheus, Alertmanager
+and Grafana. All you need is Docker with Compose v2.
+
+## 1. Start
 
 ```bash
-./scripts/start_system.sh
+docker compose up -d --build --wait
 ```
 
-This starts: Node Exporter containers → Prometheus → Grafana → Fleet Controller.
+The first run builds two images, which takes about 2 minutes. Then:
 
-Output shows PIDs and access URLs.
+1. `init` generates the API key, the controller's SSH key, and one SSH host key per node. It writes them to Docker volumes and exits. Later runs reuse them.
+2. The `controller` and five `node`s start. Each node runs `node_exporter` plus an `sshd` that accepts only the controller's key, for the unprivileged user `fleet`.
+3. `seed` registers the five nodes through the API and exits.
+4. Prometheus, Alertmanager and Grafana start, already wired to the controller.
 
----
+`docker compose ps -a` should show `init` and `seed` as *Exited (0)*, and everything else as *Up*.
 
-## Step 2: Open the Web Dashboard
+> Port 8000 already in use? Prefix the commands with `FLEET_HTTP_PORT=8080`, and use that port below.
 
-Open in your browser:
-```
-http://localhost:8000/
-```
-
-The dashboard shows all nodes with live UP/DOWN status, auto-refreshing every 5s.
-
----
-
-## Step 3: Check Fleet Controller API directly
+## 2. Open the dashboard
 
 ```bash
-curl -s http://localhost:8000/nodes | python3 -m json.tool
+docker compose exec controller cat /secrets/api_key
 ```
 
-Expected:
-```json
-[
-  {"name": "node1", "ip": "localhost", "port": 9101, "status": "UP"},
-  ...
-]
-```
+Open http://localhost:8000, click **🔑 API key** and paste the key. All five nodes should show **UP**.
 
----
-
-## Step 4: Check Prometheus Targets
-
-Open: http://localhost:9090/targets
-
-All 5 nodes should appear as **UP**.
-
----
-
-## Step 5: View Metrics in Grafana
-
-Open: http://localhost:3001  (admin / admin)
-
-The **Fleet — Node Overview** dashboard is pre-loaded with panels for:
-- CPU Usage & IO Wait
-- Memory Usage (% and bytes)
-- Disk Usage & I/O
-- Network Traffic
-- System Load Average
-- Node Uptime
-
----
-
-## Step 6: Simulate Node Failure
-
-Stop a node container:
-```bash
-docker stop node3
-```
-
-Within ~10s, the controller detects the failure (health check timeout).
-
-Expected output in controller logs:
-```
-[2026-03-12 15:30:00] [HEALTH] node3 -> UP -> DOWN
-```
-
-The web dashboard badge for node3 turns red. Prometheus marks it as DOWN.
-
----
-
-## Step 7: Restore the Node
+## 3. Break a node and watch it heal
 
 ```bash
-docker start node3
+docker compose exec node2 pkill node_exporter
 ```
 
-Within ~10s, node3 comes back UP. The controller logs the transition:
-```
-[2026-03-12 15:31:05] [HEALTH] node3 -> DOWN -> UP
-```
+Within about 3 seconds:
 
----
+1. The health monitor sees `node2` stop answering and raises **NodeDown**.
+2. The `restart-exporter` runbook (mode `auto`) runs `fleet-start-exporter` on node2 over SSH, with strict host-key checking.
+3. node2 answers again. The incident closes with its recovery time.
 
-## Step 8: Register a New Node
-
-Via the web dashboard's **Register Node** form, or via curl:
-```bash
-curl -X POST http://localhost:8000/register \
-  -H "Content-Type: application/json" \
-  -d '{"name":"node6","ip":"localhost","port":9106}'
-```
-
-The node is immediately added to the in-memory registry, `nodes.json`, and `targets.json`.
-Prometheus picks it up within 10s.
-
----
-
-## Step 9: Execute Remote SSH Command
-
-Via the web dashboard's **SSH Command** form, or via curl:
-```bash
-curl -X POST http://localhost:8000/command \
-  -H "Content-Type: application/json" \
-  -d '{
-    "host": "localhost",
-    "user": "your_username",
-    "password": "your_password",
-    "command": "uptime",
-    "ssh_port": 22
-  }'
-```
-
-Response contains stdout and (if any) stderr from the remote machine.
-
----
-
-## Step 10: Stop Everything
+The **Self-Healing** panel shows the remediation, its state and *recovered in N s*. The controller log shows the same:
 
 ```bash
-./scripts/stop_system.sh
+docker compose logs -f controller
+# [HEALTH] node2: UP -> DOWN
+# [HEAL] r-000001 restart-exporter on node2: queued
+# [HEAL] r-000001 restart-exporter on node2: running
+# [HEAL] r-000001 restart-exporter on node2: succeeded
+# [HEALTH] node2: DOWN -> UP
+# [HEAL] r-000001 node2 recovered in 2.0s
 ```
+
+**Guardrails in action:** kill the same node again within 10 s and the fix is **skipped (cooldown)**, because the controller won't hammer a node with repeated fixes. The node isn't forgotten, though. After a minute Prometheus fires its own `NodeDown`, Alertmanager delivers it to the webhook, the cooldown has passed by then, and the second signal path fixes it (about 90 s later in our runs).
+
+## 4. Benchmark it
+
+```bash
+docker compose run --rm bench        # 10 runs; pass a number for more or fewer
+```
+
+The benchmark kills `node_exporter` on each node in turn. For each run it measures three times from the moment of the failure:
+
+- when the controller noticed (**detected**)
+- when the fix finished (**fixed**)
+- when the node was healthy again (**MTTR**)
+
+It exits non-zero unless every run self-healed, so CI runs it as a test. Typical result on a laptop:
+
+```
+Healed 10/10 without a human.
+MTTR (failure -> healthy): min 2.9s  p50 2.9s  p95 3.1s  max 3.1s  avg 3.0s
+```
+
+Most of that time is the health-check interval (`FLEET_HEALTH_INTERVAL=2` in the demo, `5` by default). The fix itself takes about 0.2 s.
+
+## 5. Approvals and dry-runs
+
+Not every fix should run automatically. Send an alert through Alertmanager the way Prometheus would:
+
+```bash
+curl -s -XPOST localhost:9093/api/v2/alerts -H 'Content-Type: application/json' \
+  -d '[{"labels":{"alertname":"HighCpuUsage","instance":"node3:9100","severity":"warning"}}]'
+```
+
+After Alertmanager's 10 s grouping delay, the dashboard shows a **dry_run** remediation. `cpu-diagnostics` records the `ps` command it *would* have run, without running it. Runbooks in `approve` mode, such as `clean-disk`, instead wait for someone to click **Approve** or **Reject**. If the alert resolves first, the pending fix is cancelled.
+
+The runbooks live in [`deploy/runbooks.json`](../deploy/runbooks.json). Edit them, then run `docker compose up -d --build controller`.
+
+## 6. Metrics and Grafana
+
+- **Grafana:** http://localhost:3001 (anonymous view, or admin / admin) has the *Fleet — Node Overview* dashboard.
+- **Prometheus:** http://localhost:9090. Try `fleet_recovery_seconds_sum / fleet_recovery_seconds_count` (mean time to recovery) or `fleet_remediations_total`.
+- **Audit log:** `GET /audit` with the API key lists every remediation step.
+
+## 7. Stop
+
+```bash
+docker compose down        # keeps keys, registered nodes and the audit log
+docker compose down -v     # deletes them too
+```
+
+## Running without Docker Compose
+
+`scripts/setup.sh` and `scripts/start_system.sh` run the same system directly on a Linux host. See the main [README](../README.md).

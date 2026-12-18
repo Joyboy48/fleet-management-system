@@ -20,6 +20,8 @@
 
 #include "httplib.h"
 
+#include <algorithm>
+#include <chrono>
 #include <csignal>
 #include <filesystem>
 #include <iostream>
@@ -66,6 +68,10 @@ bool is_loopback(const std::string& addr) {
 } // namespace
 
 int main() {
+    // Flush every log line. Under Docker or systemd stdout is a pipe, which is
+    // block-buffered by default, so events would show up in the logs late.
+    std::cout << std::unitbuf;
+
     // A client hanging up mid-response must not kill the process.
     std::signal(SIGPIPE, SIG_IGN);
 
@@ -163,7 +169,10 @@ int main() {
     });
     remediation.start();
 
-    HealthMonitor monitor(registry, make_http_metrics_probe());
+    // Probe timeout stays below the interval so a slow node can't stretch a cycle.
+    const auto interval = std::chrono::seconds(cfg.health_interval_sec);
+    HealthMonitor monitor(registry, make_http_metrics_probe(std::min(interval, std::chrono::seconds(3))), interval);
+    std::cout << "[INFO] Health check every " << cfg.health_interval_sec << "s\n";
     monitor.on_cycle([&metrics](const NodeRegistry::Counts& c) { metrics.set_nodes(c.total, c.up); });
     // The health monitor notices a dead node within one cycle (~5s), well
     // before a Prometheus alert would fire, so it drives NodeDown directly.

@@ -1,0 +1,96 @@
+#!/bin/bash
+# Self-healing benchmark: kill a node's exporter, time how long the fleet
+# takes to notice, fix and be healthy again. Repeats across the nodes.
+#
+#   docker compose run --rm bench [RUNS]
+#
+# Faults are injected over SSH as the unprivileged "fleet" user, with the
+# same key and strict host-key checking the controller uses. No Docker
+# socket is involved anywhere. Exits non-zero unless every run self-healed.
+set -euo pipefail
+
+RUNS="${1:-10}"
+API="${FLEET_API:-http://controller:8000}"
+read -r -a NODES <<< "${FLEET_NODES:?FLEET_NODES must list the node names}"
+KEY="$(cat "${FLEET_API_KEY_FILE:?}")"
+SSH=(ssh -i "${FLEET_SSH_KEY:?}" -o UserKnownHostsFile="${FLEET_SSH_KNOWN_HOSTS:?}"
+     -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=ERROR)
+TIMEOUT=60
+
+api()  { curl -fsS -H "X-API-Key: $KEY" "$API$1"; }
+now()  { date +%s.%N; }
+secs() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", b - a }'; }
+latest_for() { api '/remediations?limit=100' | jq -r --arg n "$1" '[.items[] | select(.node == $n)][0] // {} | "\(.id // "-") \(.state // "-")"'; }
+status_of()  { api '/nodes' | jq -r --arg n "$1" '.[] | select(.name == $n) | .status'; }
+
+wait_up() {
+    local deadline=$(( $(date +%s) + TIMEOUT ))
+    until [ "$(status_of "$1")" = "UP" ]; do
+        [ "$(date +%s)" -lt "$deadline" ] || return 1
+        sleep 0.5
+    done
+}
+
+echo "Self-healing benchmark: $RUNS run(s) across ${#NODES[@]} node(s)"
+echo "Fault: kill node_exporter (the process Prometheus and the controller depend on)"
+echo
+printf '%-4s %-8s %10s %10s %12s  %s\n' run node detected fixed healthy result
+printf '%-4s %-8s %10s %10s %12s  %s\n' --- ---- "(+s)" "(+s)" "(MTTR, s)" ------
+
+healed=0
+: > /tmp/mttr
+for ((i = 0; i < RUNS; i++)); do
+    node="${NODES[i % ${#NODES[@]}]}"
+    if ! wait_up "$node"; then
+        printf '%-4s %-8s %10s %10s %12s  %s\n' $((i + 1)) "$node" - - - "node not UP before the run"
+        continue
+    fi
+    read -r before _ <<< "$(latest_for "$node")"
+
+    t0=$(now)
+    "${SSH[@]}" "fleet@$node" 'pkill -x node_exporter'
+
+    detected="" fixed="" healthy="" result="timed out"
+    deadline=$(( $(date +%s) + TIMEOUT ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        read -r id state <<< "$(latest_for "$node")"
+        if [ "$id" != "$before" ]; then
+            [ -n "$detected" ] || detected=$(now)
+            case "$state" in
+                succeeded) [ -n "$fixed" ] || fixed=$(now) ;;
+                failed|skipped|rejected|dry_run) result="$state ($id)"; break ;;
+            esac
+        fi
+        if [ -n "$fixed" ] && [ "$(status_of "$node")" = "UP" ]; then
+            healthy=$(now)
+            result="healed ($id)"
+            break
+        fi
+        sleep 0.2
+    done
+
+    d=$([ -n "$detected" ] && secs "$t0" "$detected" || echo -)
+    f=$([ -n "$fixed" ] && secs "$t0" "$fixed" || echo -)
+    h=$([ -n "$healthy" ] && secs "$t0" "$healthy" || echo -)
+    printf '%-4s %-8s %10s %10s %12s  %s\n' $((i + 1)) "$node" "$d" "$f" "$h" "$result"
+    if [ -n "$healthy" ]; then
+        healed=$((healed + 1))
+        echo "$h" >> /tmp/mttr
+    fi
+    sleep 1
+done
+
+echo
+if [ "$healed" -gt 0 ]; then
+    sort -n /tmp/mttr | awk -v runs="$RUNS" -v healed="$healed" '
+        { v[NR] = $1; sum += $1 }
+        function pct(p,   k) { k = int(p * NR + 0.999999); if (k < 1) k = 1; return v[k] }
+        END {
+            printf "Healed %d/%d without a human.\n", healed, runs
+            printf "MTTR (failure -> healthy): min %.1fs  p50 %.1fs  p95 %.1fs  max %.1fs  avg %.1fs\n",
+                   v[1], pct(0.50), pct(0.95), v[NR], sum / NR
+        }'
+else
+    echo "Healed 0/$RUNS."
+fi
+[ "$healed" -eq "$RUNS" ]

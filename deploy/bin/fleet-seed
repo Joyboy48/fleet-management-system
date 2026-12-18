@@ -1,0 +1,23 @@
+#!/bin/bash
+# Registers the demo nodes with the controller (idempotent: 409 = already there).
+set -euo pipefail
+
+API="${FLEET_API:-http://controller:8000}"
+NODES="${FLEET_NODES:?FLEET_NODES must list the node names}"
+KEY="$(cat "${FLEET_API_KEY_FILE:?}")"
+
+for _ in $(seq 1 60); do
+    curl -fsS "$API/health" >/dev/null 2>&1 && break
+    sleep 1
+done
+
+for node in $NODES; do
+    code=$(curl -sS -o /tmp/resp -w '%{http_code}' -X POST "$API/register" \
+        -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+        -d "{\"name\":\"$node\",\"ip\":\"$node\",\"port\":9100}")
+    case "$code" in
+        2??) echo "[seed] registered $node" ;;
+        409) echo "[seed] $node already registered" ;;
+        *)   echo "[seed] registering $node failed (HTTP $code): $(cat /tmp/resp)" >&2; exit 1 ;;
+    esac
+done

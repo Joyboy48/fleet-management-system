@@ -1,0 +1,14 @@
+# Keep the build context small and free of local state and secrets.
+.git
+.github
+**/build
+**/build-*
+controller/controller
+controller/data
+monitoring/data
+monitoring/grafana/data
+**/*.db
+**/audit.log
+**/.api_key
+**/*.o
+**/*.d
