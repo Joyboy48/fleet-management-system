@@ -88,13 +88,26 @@ After Alertmanager's 10 s grouping delay, the dashboard shows a **dry_run** reme
 
 The runbooks live in [`deploy/runbooks.json`](../deploy/runbooks.json). Edit them, then run `docker compose up -d --build controller`.
 
-## 6. Metrics and Grafana
+## 6. Chaos game day
 
+Open the **Chaos Lab** panel and click **▶ Run game day**, or run:
+
+```bash
+docker compose run --rm --entrypoint fleet-gameday bench
+```
+
+Each fault in [`deploy/chaos.json`](../deploy/chaos.json) runs once, on a different healthy node. For each one you see a live timeline (*injected → detected → remediation running → succeeded → healthy*) and a verdict against its hypothesis. The run ends with a scorecard, and the command exits non-zero if any hypothesis failed, so CI uses it as a test.
+
+Try the **■ STOP** button during a `cpu-burn`: the experiment is marked *aborted* and the load disappears within a second. Faults also time out on the node itself, so even `docker compose kill controller` in the middle of an experiment can't leave a node broken.
+
+To see a failed hypothesis, make the restart runbook naive again. In [`deploy/node/fleet-start-exporter`](../deploy/node/fleet-start-exporter), replace the `answers` health check with a plain `pgrep`. Rebuild with `docker compose up -d --build`, run the game day, and watch `freeze-exporter` fail: the runbook reports success while the node stays down. That's the bug chaos mode found in this project.
+
+## 7. Metrics and Grafana
 - **Grafana:** http://localhost:3001 (anonymous view, or admin / admin) has the *Fleet — Node Overview* dashboard.
-- **Prometheus:** http://localhost:9090. Try `fleet_recovery_seconds_sum / fleet_recovery_seconds_count` (mean time to recovery) or `fleet_remediations_total`.
+- **Prometheus:** http://localhost:9090. Try `fleet_recovery_seconds_sum / fleet_recovery_seconds_count` (mean time to recovery) or `fleet_remediations_total` and `fleet_chaos_experiments_total`.
 - **Audit log:** `GET /audit` with the API key lists every remediation step.
 
-## 7. Stop
+## 8. Stop
 
 ```bash
 docker compose down        # keeps keys, registered nodes and the audit log

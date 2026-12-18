@@ -1,0 +1,48 @@
+#!/bin/bash
+# Fault injection on a demo node, run by the controller over SSH as "fleet".
+#
+#   fleet-chaos kill-exporter            crash node_exporter
+#   fleet-chaos freeze-exporter SECONDS  hang it (SIGSTOP); thaws itself after SECONDS
+#   fleet-chaos cpu-burn SECONDS         load every core; stops itself after SECONDS
+#   fleet-chaos revert                   undo everything now
+#
+# Every timed fault undoes itself even if the controller never calls revert
+# (crash, network loss), so a node can't be left broken by accident.
+set -euo pipefail
+
+MAX=600
+seconds() {
+    local s="${1:-}"
+    [[ "$s" =~ ^[0-9]+$ ]] && [ "$s" -ge 1 ] && [ "$s" -le "$MAX" ] || { echo "seconds must be 1-$MAX" >&2; exit 2; }
+    echo "$s"
+}
+# Background helpers are fully detached so the SSH session ends immediately.
+detach() { setsid -f "$@" </dev/null >/dev/null 2>&1; }
+
+case "${1:-}" in
+    kill-exporter)
+        pkill -x node_exporter && echo "killed node_exporter" || { echo "node_exporter was not running" >&2; exit 1; }
+        ;;
+    freeze-exporter)
+        s=$(seconds "${2:-}")
+        pkill -STOP -x node_exporter || { echo "node_exporter is not running" >&2; exit 1; }
+        detach sh -c "sleep $s; pkill -CONT -x node_exporter"
+        echo "froze node_exporter for ${s}s"
+        ;;
+    cpu-burn)
+        s=$(seconds "${2:-}")
+        for _ in $(seq "$(nproc)"); do
+            detach timeout "$s" sh -c 'while :; do :; done'
+        done
+        echo "burning $(nproc) core(s) for ${s}s"
+        ;;
+    revert)
+        pkill -CONT -x node_exporter 2>/dev/null || true
+        pkill -f "^timeout [0-9]+ sh -c while :; do :; done" 2>/dev/null || true
+        echo "reverted"
+        ;;
+    *)
+        echo "usage: fleet-chaos kill-exporter | freeze-exporter SECONDS | cpu-burn SECONDS | revert" >&2
+        exit 2
+        ;;
+esac

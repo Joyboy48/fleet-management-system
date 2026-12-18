@@ -102,6 +102,9 @@ public:
     std::optional<Remediation> get(const std::string& id) const;
     const RunbookSet&          runbooks() const { return runbooks_; }
 
+    // Seconds until no runbook is in cooldown for this node (0 = a fix could run now).
+    double cooldown_remaining(const std::string& node) const;
+
     struct Summary {
         int total = 0, succeeded = 0, failed = 0, pending_approval = 0;
         int skipped = 0, dry_run = 0, rejected = 0;

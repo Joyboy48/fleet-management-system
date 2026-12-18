@@ -1,0 +1,54 @@
+#!/bin/bash
+# Run a chaos game day: every configured fault once, each on a different
+# healthy node, then print the scorecard. Exits non-zero unless every
+# hypothesis held.
+#
+#   docker compose run --rm --entrypoint fleet-gameday bench
+set -euo pipefail
+
+API="${FLEET_API:-http://controller:8000}"
+KEY="$(cat "${FLEET_API_KEY_FILE:?}")"
+TIMEOUT="${GAMEDAY_TIMEOUT:-600}"
+
+api() { curl -sS -H "X-API-Key: $KEY" "$@"; }
+
+resp=$(api -w '\n%{http_code}' -X POST "$API/chaos/gameday")
+code=$(tail -n 1 <<< "$resp")
+body=$(sed '$d' <<< "$resp")
+if [ "$code" != "202" ]; then
+    echo "Could not start a game day (HTTP $code): $(jq -r '.error // .' <<< "$body")" >&2
+    exit 1
+fi
+gid=$(jq -r .id <<< "$body")
+echo "Game day $gid started: $(api "$API/chaos" | jq -r '[.faults[].name] | join(", ")')"
+echo
+
+deadline=$(( $(date +%s) + TIMEOUT ))
+shown=""
+while :; do
+    status=$(api "$API/chaos")
+    # Print each experiment once, as it finishes.
+    while IFS=$'\t' read -r id fault node state verdict; do
+        [ -n "$id" ] || continue
+        case " $shown " in *" $id "*) continue ;; esac
+        shown="$shown $id"
+        printf '  %-8s %-16s %-6s %-7s %s\n' "$id" "$fault" "$node" "$state" "$verdict"
+    done < <(jq -r --arg g "$gid" '.experiments | reverse | .[]
+              | select(.gameday_id == $g and (.state == "passed" or .state == "failed" or .state == "aborted"))
+              | [.id, .fault, (.node // "-"), .state, .verdict] | @tsv' <<< "$status")
+
+    if [ "$(jq -r --arg g "$gid" 'select(.gameday.id == $g) | .gameday.finished' <<< "$status")" = "true" ]; then
+        break
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+        echo "Timed out after ${TIMEOUT}s; aborting." >&2
+        api -X POST "$API/chaos/abort" >/dev/null
+        exit 1
+    fi
+    sleep 1
+done
+
+echo
+jq -r '.gameday | "Scorecard: \(.passed) passed, \(.failed) failed, \(.aborted) aborted"
+       + (if .avg_heal_seconds > 0 then " · average self-heal \(.avg_heal_seconds * 10 | round / 10)s" else "" end)' <<< "$status"
+[ "$(jq -r '.gameday.failed + .gameday.aborted' <<< "$status")" = "0" ]

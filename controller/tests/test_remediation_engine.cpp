@@ -349,6 +349,22 @@ TEST_F(EngineFixture, ResolvedAlertCancelsQueuedFix) {
     EXPECT_EQ(executions.load(), 0);
 }
 
+TEST_F(EngineFixture, CooldownRemainingMatchesTheGuardrail) {
+    make_engine(RemediationMode::Auto);   // cooldown 60s
+    EXPECT_EQ(engine->cooldown_remaining("node1"), 0);
+    fire();
+    engine->run_next();
+    resolve();
+    now += 20s;
+    EXPECT_DOUBLE_EQ(engine->cooldown_remaining("node1"), 40);
+    EXPECT_EQ(engine->cooldown_remaining("node2"), 0);
+    EXPECT_EQ(state_of(fire().remediation_id), State::Skipped);   // guardrail agrees
+    now += 40s;
+    EXPECT_LE(engine->cooldown_remaining("node1"), 0);
+    resolve();
+    EXPECT_EQ(state_of(fire().remediation_id), State::Queued);
+}
+
 TEST_F(EngineFixture, RecentIsNewestFirstAndSummaryCounts) {
     make_engine(RemediationMode::Auto);
     fire("node1");

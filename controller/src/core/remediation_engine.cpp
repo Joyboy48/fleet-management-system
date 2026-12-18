@@ -156,6 +156,22 @@ RemediationEngine::guardrail_locked(const Runbook& rb, const std::string& node,
     return std::nullopt;
 }
 
+double RemediationEngine::cooldown_remaining(const std::string& node) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = now_();
+    double left = 0;
+    // Same rule as guardrail_locked: the last non-skipped remediation starts the cooldown.
+    for (const auto& r : history_) {
+        if (r.node != node || r.state == RemediationState::Skipped) continue;
+        for (const auto& rb : runbooks_.runbooks) {
+            if (rb.name != r.runbook) continue;
+            const double since = duration<double>(now - r.created_at).count();
+            left = std::max(left, rb.cooldown_sec - since);
+        }
+    }
+    return left;
+}
+
 RemediationEngine::Outcome RemediationEngine::handle(const Signal& s) {
     Outcome out;
     std::vector<std::pair<Remediation, Change>> changed;

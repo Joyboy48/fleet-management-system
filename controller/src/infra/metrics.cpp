@@ -26,6 +26,11 @@ void MetricsRegistry::observe_recovery(double seconds) {
     recovery_last_ = seconds;
 }
 
+void MetricsRegistry::record_chaos(const std::string& fault, const std::string& result) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++chaos_[{fault, result}];
+}
+
 std::string MetricsRegistry::render() const {
     std::ostringstream out;
 
@@ -64,6 +69,15 @@ std::string MetricsRegistry::render() const {
     out << "# HELP fleet_last_recovery_seconds Time to recovery of the most recent self-healed incident\n";
     out << "# TYPE fleet_last_recovery_seconds gauge\n";
     out << "fleet_last_recovery_seconds " << recovery_last_ << "\n";
+
+    if (!chaos_.empty()) {
+        out << "\n# HELP fleet_chaos_experiments_total Chaos experiments by fault and result\n";
+        out << "# TYPE fleet_chaos_experiments_total counter\n";
+        for (const auto& [key, count] : chaos_) {
+            out << "fleet_chaos_experiments_total{fault=\"" << key.first << "\",result=\""
+                << key.second << "\"} " << count << "\n";
+        }
+    }
 
     return out.str();
 }

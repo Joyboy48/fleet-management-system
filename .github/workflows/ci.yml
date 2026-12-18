@@ -73,7 +73,7 @@ jobs:
           docker compose config -q
 
   compose-demo:
-    name: Docker demo (compose up + self-healing benchmark)
+    name: Docker demo (compose up + benchmark + chaos game day)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -81,6 +81,8 @@ jobs:
         run: docker compose up -d --build --wait
       - name: Kill exporters, require every one to self-heal
         run: docker compose run --rm bench 5
+      - name: Chaos game day, every hypothesis must hold
+        run: docker compose run --rm --entrypoint fleet-gameday bench
       - name: Logs on failure
         if: failure()
         run: docker compose logs --no-color

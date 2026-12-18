@@ -24,7 +24,7 @@ WORKDIR /app
 COPY --from=build /src/build/controller /app/controller/controller
 COPY controller/config/ /app/controller/config/
 COPY dashboard/ /app/dashboard/
-COPY deploy/runbooks.json /app/deploy/runbooks.json
+COPY deploy/runbooks.json deploy/chaos.json /app/deploy/
 COPY deploy/bin/ /usr/local/bin/
 RUN chmod 755 /usr/local/bin/fleet-*
 RUN mkdir -p /app/controller/data /app/monitoring \

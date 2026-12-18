@@ -82,6 +82,8 @@ bool load_config_from_env(Config& cfg, std::string& error) {
     }
 
     cfg.runbooks_path = env_or("FLEET_RUNBOOKS", "");
+    cfg.chaos_enabled = env_flag("FLEET_CHAOS");
+    cfg.chaos_path    = env_or("FLEET_CHAOS_FILE", "");
 
     std::string interval = env_or("FLEET_HEALTH_INTERVAL", "");
     if (!interval.empty() && !parse_int(interval, 1, 300, cfg.health_interval_sec)) {

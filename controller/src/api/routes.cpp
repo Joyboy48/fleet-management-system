@@ -3,6 +3,7 @@
 #include "api/alert_webhook.h"
 #include "api/auth_guard.h"
 #include "app/config.h"
+#include "core/chaos.h"
 #include "core/node_registry.h"
 #include "core/remediation_engine.h"
 #include "core/validation.h"
@@ -407,6 +408,97 @@ void handle_list_runbooks(AppContext& ctx, const httplib::Request&, httplib::Res
                     "application/json");
 }
 
+// ── Chaos ────────────────────────────────────────────────────────────────────
+
+json to_json(const Experiment& e) {
+    auto opt_num = [](const std::optional<double>& v) { return v ? json(*v) : json(nullptr); };
+    json timeline = json::array();
+    for (const auto& ev : e.timeline) timeline.push_back({{"at", ev.at}, {"what", ev.what}});
+    return {
+        {"id", e.id},
+        {"gameday_id", e.gameday_id.empty() ? json(nullptr) : json(e.gameday_id)},
+        {"fault", e.fault},
+        {"node", e.node.empty() ? json(nullptr) : json(e.node)},
+        {"hypothesis", to_string(e.hypothesis)},
+        {"state", to_string(e.state)},
+        {"verdict", e.verdict},
+        {"created_at", iso8601(e.created_at)},
+        {"started_at", e.started_at ? json(iso8601(*e.started_at)) : json(nullptr)},
+        {"finished_at", e.finished_at ? json(iso8601(*e.finished_at)) : json(nullptr)},
+        {"detected_after", opt_num(e.detected_after)},
+        {"fixed_after", opt_num(e.fixed_after)},
+        {"healthy_after", opt_num(e.healthy_after)},
+        {"remediation_id", e.remediation_id.empty() ? json(nullptr) : json(e.remediation_id)},
+        {"timeline", timeline},
+    };
+}
+
+bool chaos_enabled(AppContext& ctx, httplib::Response& res) {
+    if (ctx.chaos) return true;
+    json_error(res, 403, "chaos mode is disabled (start the controller with FLEET_CHAOS=1)");
+    return false;
+}
+
+void send_start_result(httplib::Response& res, const ChaosEngine::StartResult& r) {
+    switch (r.status) {
+        case ChaosEngine::Status::Started:
+            res.status = 202;
+            res.set_content(dump(json{{"id", r.id}}), "application/json");
+            return;
+        case ChaosEngine::Status::Busy:            return json_error(res, 409, r.reason);
+        case ChaosEngine::Status::UnknownFault:    return json_error(res, 400, r.reason);
+        case ChaosEngine::Status::NotATarget:      return json_error(res, 403, r.reason);
+        case ChaosEngine::Status::NodeNotUp:       return json_error(res, 409, r.reason);
+        case ChaosEngine::Status::NoHealthyTarget: return json_error(res, 409, r.reason);
+    }
+}
+
+// GET /chaos: config, what is running, recent experiments, last game day.
+void handle_chaos_status(AppContext& ctx, const httplib::Request&, httplib::Response& res) {
+    if (!ctx.chaos) {
+        res.set_content(dump(json{{"enabled", false}}), "application/json");
+        return;
+    }
+    const ChaosConfig& cfg = ctx.chaos->config();
+    json faults = json::array();
+    for (const auto& f : cfg.faults) {
+        faults.push_back({{"name", f.name}, {"description", f.description},
+                          {"hypothesis", to_string(f.hypothesis)},
+                          {"duration_seconds", f.duration_sec}, {"within_seconds", f.within_sec}});
+    }
+    json experiments = json::array();
+    for (const auto& e : ctx.chaos->recent(20)) experiments.push_back(to_json(e));
+    json gameday = nullptr;
+    if (auto g = ctx.chaos->last_gameday()) {
+        gameday = {{"id", g->id}, {"experiments", g->experiment_ids}, {"finished", g->finished},
+                   {"passed", g->passed}, {"failed", g->failed}, {"aborted", g->aborted},
+                   {"avg_heal_seconds", g->avg_heal_seconds}};
+    }
+    res.set_content(dump(json{{"enabled", true},
+                              {"targets", cfg.all_targets ? json("*") : json(cfg.targets)},
+                              {"faults", faults},
+                              {"busy", ctx.chaos->busy()},
+                              {"experiments", experiments},
+                              {"gameday", gameday}}),
+                    "application/json");
+}
+
+// POST /chaos/experiments {"fault": "...", "node": "..." (optional)}
+void handle_chaos_run(AppContext& ctx, const httplib::Request& req, httplib::Response& res) {
+    if (!chaos_enabled(ctx, res)) return;
+    auto body = req.body.empty() ? json::object() : json::parse(req.body);
+    const std::string fault = body.value("fault", "");
+    const std::string node  = body.value("node", "");
+    if (!node.empty() && !is_valid_node_name(node)) return json_error(res, 400, "invalid node name");
+    auto r = ctx.chaos->run(fault, node);
+    ctx.audit.log_event(ctx.auth.actor_id(), req.remote_addr, "chaos:start", node.empty() ? "auto" : node,
+                        r.status == ChaosEngine::Status::Started ? "success" : "refused",
+                        "fault=" + fault + (r.id.empty() ? " " + r.reason : " id=" + r.id));
+    send_start_result(res, r);
+}
+
+}  // namespace (reopened below)
+namespace {
 } // namespace
 
 void register_routes(httplib::Server& server, AppContext& ctx) {
@@ -439,6 +531,25 @@ void register_routes(httplib::Server& server, AppContext& ctx) {
                 protect(ctx, [&ctx](auto& req, auto& res) { handle_decision(ctx, req, res, true); }));
     server.Post(R"(/remediations/([A-Za-z0-9-]+)/reject)",
                 protect(ctx, [&ctx](auto& req, auto& res) { handle_decision(ctx, req, res, false); }));
+    // Chaos (403 unless the controller runs with FLEET_CHAOS=1)
+    server.Get("/chaos", protect(ctx, [&ctx](auto& req, auto& res) { handle_chaos_status(ctx, req, res); }));
+    server.Post("/chaos/experiments", protect(ctx, [&ctx](auto& req, auto& res) { handle_chaos_run(ctx, req, res); }));
+    server.Post("/chaos/gameday", protect(ctx, [&ctx](auto& req, auto& res) {
+        if (!chaos_enabled(ctx, res)) return;
+        auto r = ctx.chaos->gameday();
+        ctx.audit.log_event(ctx.auth.actor_id(), req.remote_addr, "chaos:gameday", "fleet",
+                            r.status == ChaosEngine::Status::Started ? "success" : "refused",
+                            r.id.empty() ? r.reason : "id=" + r.id);
+        send_start_result(res, r);
+    }));
+    server.Post("/chaos/abort", protect(ctx, [&ctx](auto& req, auto& res) {
+        if (!chaos_enabled(ctx, res)) return;
+        const bool aborted = ctx.chaos->abort();
+        ctx.audit.log_event(ctx.auth.actor_id(), req.remote_addr, "chaos:abort", "fleet",
+                            aborted ? "success" : "nothing running");
+        res.set_content(dump(json{{"aborted", aborted}}), "application/json");
+    }));
+
     server.Get("/runbooks",
                protect(ctx, [&ctx](auto& req, auto& res) { handle_list_runbooks(ctx, req, res); }));
 
