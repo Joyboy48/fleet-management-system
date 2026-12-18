@@ -11,7 +11,7 @@ struct Config {
     std::string bind_addr   = "127.0.0.1";             // FLEET_BIND_ADDR
     int         port        = 8000;                    // FLEET_PORT
     std::string cors_origin = "http://localhost:8000"; // FLEET_CORS_ORIGIN
-    std::string api_key;                               // FLEET_API_KEY (required)
+    std::string api_key;                               // FLEET_API_KEY or FLEET_API_KEY_FILE (required)
     bool        allow_no_auth = false;                 // FLEET_ALLOW_NO_AUTH=1 (dev only)
 
     // --- SSH ---
@@ -20,6 +20,9 @@ struct Config {
     std::string ssh_host_key_policy = "strict";        // FLEET_SSH_HOST_KEY_POLICY: strict | accept-new
     bool        allow_ssh_password  = false;           // FLEET_ALLOW_SSH_PASSWORD=1
     int         ssh_timeout_sec     = 30;              // FLEET_SSH_TIMEOUT
+
+    // --- Health checks ---
+    int         health_interval_sec = 5;               // FLEET_HEALTH_INTERVAL (1-300)
 
     // --- Self-healing ---
     std::string runbooks_path;                         // FLEET_RUNBOOKS (default: controller/config/runbooks.json)

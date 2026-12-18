@@ -52,7 +52,7 @@ kill $CPID; wait $CPID 2>/dev/null
 FLEET_API_KEY=$KEY FLEET_SSH_HOST_KEY_POLICY=accept-new $C >>/tmp/ctrl.log 2>&1 &
 CPID=$!; sleep 1
 
-check "bound to 127.0.0.1 only" "$(grep -c 'listening on http://127.0.0.1:8000' /tmp/ctrl.log)" "1"
+check "bound to 127.0.0.1 only" "$(grep 'listening on http://' /tmp/ctrl.log | tail -n 1 | grep -c 'listening on http://127.0.0.1:8000$')" "1"
 check "/health is public"         "$(code $API/health)" "200"
 check "/nodes without key -> 401" "$(code $API/nodes)" "401"
 check "/nodes wrong key -> 401"   "$(code -H 'X-API-Key: wrongwrongwrongwrong' $API/nodes)" "401"

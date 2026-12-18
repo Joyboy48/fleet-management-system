@@ -1,0 +1,42 @@
+{
+  "global_max_per_hour": 200,
+  "defaults": {
+    "mode": "approve",
+    "timeout_seconds": 60,
+    "cooldown_seconds": 120,
+    "max_attempts_per_hour": 3
+  },
+  "runbooks": [
+    {
+      "name": "restart-exporter",
+      "alert": "NodeDown",
+      "description": "The node stopped answering. Start node_exporter again over SSH (idempotent: does nothing if it is already running).",
+      "mode": "auto",
+      "executor": "ssh",
+      "ssh_user": "fleet",
+      "command": "fleet-start-exporter",
+      "timeout_seconds": 20,
+      "cooldown_seconds": 10,
+      "max_attempts_per_hour": 60
+    },
+    {
+      "name": "clean-disk",
+      "alert": "DiskAlmostFull",
+      "description": "Free space: delete temp files older than 2 days. Needs approval because it deletes data.",
+      "mode": "approve",
+      "executor": "ssh",
+      "ssh_user": "fleet",
+      "command": "find /tmp /var/tmp -xdev -type f -user fleet -mtime +2 -delete; df -h /",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "cpu-diagnostics",
+      "alert": "HighCpuUsage",
+      "description": "Capture the top CPU consumers for whoever investigates. Dry-run until you trust it.",
+      "mode": "dry-run",
+      "executor": "ssh",
+      "ssh_user": "fleet",
+      "command": "ps -eo pid,user,%cpu,%mem,etime,comm --sort=-%cpu | head -n 15"
+    }
+  ]
+}
