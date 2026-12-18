@@ -7,6 +7,10 @@ verified SSH, and **fixes failures by itself**. It detects the failure, runs a
 runbook, and measures how long recovery took. Prometheus, Alertmanager and
 Grafana are wired in.
 
+![A node's exporter is killed; within two seconds the controller marks it DOWN, runs the restart-exporter runbook over SSH, and the node is UP again](docs/images/self-healing.gif)
+
+<sub>Real capture of the demo stack: `node2`'s exporter is killed, the health monitor marks it DOWN, the `restart-exporter` runbook fixes it over SSH, and recovery time is recorded. No human involved.</sub>
+
 ```
 $ docker compose run --rm bench
 run  node       detected      fixed      healthy  result
@@ -55,15 +59,73 @@ Port 8000 already in use? Run `FLEET_HTTP_PORT=8080 docker compose up -d --build
 
 ---
 
-## System Components
+## Architecture
+
+```mermaid
+flowchart LR
+    user(["Operator<br/>dashboard · curl"])
+
+    subgraph monitoring["Monitoring"]
+        prometheus["Prometheus"]
+        alertmanager["Alertmanager"]
+        grafana["Grafana"]
+    end
+
+    subgraph controller["Fleet controller · C++17"]
+        api["REST API<br/>API key · audit log"]
+        db[("SQLite")]
+        health["Health monitor<br/>probes every node"]
+        remediation["Remediation engine<br/>runbooks + guardrails"]
+        chaos["Chaos engine<br/>experiments · game days"]
+        ssh["SSH executor<br/>strict host keys"]
+    end
+
+    subgraph nodes["Nodes × 5"]
+        exporter["node_exporter"]
+        sshd["sshd<br/>key-only"]
+    end
+
+    user --> api
+    grafana --> prometheus
+    prometheus --> alertmanager
+    alertmanager -->|webhook| api
+    api --- db
+    api --> remediation
+    health -->|NodeDown| remediation
+    chaos -.->|watches| health
+    chaos -->|inject fault| ssh
+    remediation -->|runbook| ssh
+    ssh --> sshd
+    health -->|"GET /metrics"| exporter
+    prometheus -->|scrape| exporter
+```
+
+Two paths lead to a fix:
+- **The health monitor** probes every node each cycle and raises `NodeDown` within seconds.
+- **Prometheus alerts**, such as a full disk or high CPU, arrive through the Alertmanager webhook.
+
+Both feed the **remediation engine**. It matches the alert to a runbook, applies its guardrails (dedupe, cooldown, per-node attempt cap, global circuit breaker) and runs the action over SSH. The **chaos engine** sits on top: it breaks a node on purpose through the same SSH path, then watches the other two components to judge whether the fleet healed.
 
 | Component | Technology | Role |
 |---|---|---|
-| Fleet Controller | C++ / cpp-httplib | REST API, health monitoring, SSH executor |
-| Node Exporters | Docker / Prometheus node_exporter | Expose system metrics |
-| Prometheus | Prometheus 2.x | Metrics collection + time-series DB |
-| Grafana | Grafana | Metrics visualization |
-| Web Dashboard | HTML/CSS/JS | Fleet management UI |
+| Fleet controller | C++17, cpp-httplib, libssh, SQLite | REST API, health monitor, remediation and chaos engines, SSH executor |
+| Web dashboard | HTML/CSS/JS, served by the controller | Fleet status, self-healing, Chaos Lab, SSH, Grafana embed |
+| Nodes | Docker, node_exporter, OpenSSH | Simulated Linux hosts |
+| Prometheus + Alertmanager | Prometheus 2.x | Metrics, alert rules, webhook to the controller |
+| Grafana | Grafana (auto-provisioned) | Metrics dashboards |
+
+More detail, including threads, locking and shutdown order: [docs/architecture.md](docs/architecture.md).
+
+## Screenshots
+
+![The fleet dashboard: five healthy nodes, the Self-Healing panel, the Chaos Lab, SSH and registration forms, and the embedded Grafana dashboard](docs/images/dashboard.png)
+
+<details>
+<summary>Grafana: node overview (auto-provisioned)</summary>
+
+![Grafana dashboard with CPU, memory, disk and network panels for the five nodes](docs/images/grafana.png)
+
+</details>
 
 ---
 
@@ -152,6 +214,8 @@ docker stop node2
 ## Chaos Mode
 
 Self-healing you've never seen fail is self-healing you can't trust. Chaos mode breaks nodes **on purpose** and checks a hypothesis about what happens next:
+
+![A game day in the dashboard's Chaos Lab: kill-exporter, freeze-exporter and cpu-burn run one after another on different nodes, each with a live timeline, ending in a 3 passed scorecard](docs/images/chaos-gameday.gif)
 
 ```
 $ docker compose run --rm --entrypoint fleet-gameday bench
@@ -341,9 +405,10 @@ fleet-management-system/
 │   │   ├── app/           config (FLEET_* environment)
 │   │   ├── api/           auth_guard, routes
 │   │   ├── core/          node, validation, node_registry, health_monitor,
-│   │   │                  runbook, remediation_engine
+│   │   │                  runbook, remediation_engine, chaos
 │   │   └── infra/         node_store (SQLite), ssh_executor, prometheus_targets,
-│   │                      audit_logger, metrics, runbook_loader, action_executor
+│   │                      audit_logger, metrics, runbook_loader, chaos_loader,
+│   │                      action_executor
 │   ├── config/        runbooks.json (self-healing)
 │   ├── tests/         GoogleTest unit tests
 │   ├── third_party/   httplib.h
@@ -353,9 +418,10 @@ fleet-management-system/
 ├── docker-compose.yml   one-command demo
 ├── deploy/              demo images and configs
 │   ├── controller.Dockerfile, node.Dockerfile
-│   ├── bin/             fleet-init (keys), fleet-seed (register), fleet-bench (benchmark)
-│   ├── node/            sshd_config, entrypoint, fleet-start-exporter
-│   ├── runbooks.json, prometheus.yml, alertmanager.yml
+│   ├── bin/             fleet-init (keys), fleet-seed (register), fleet-bench (benchmark),
+│   │                    fleet-gameday (chaos scorecard)
+│   ├── node/            sshd_config, entrypoint, fleet-start-exporter, fleet-chaos
+│   ├── runbooks.json, chaos.json, prometheus.yml, alertmanager.yml
 │   └── grafana/provisioning/
 ├── .github/workflows/ci.yml
 ├── monitoring/
@@ -372,10 +438,12 @@ fleet-management-system/
 ├── scripts/
 │   ├── start_system.sh
 │   ├── stop_system.sh
-│   └── setup.sh
+│   ├── setup.sh
+│   └── capture_readme_media.py   (regenerates docs/images from the demo stack)
 ├── tests/
 │   └── security_smoke.sh
 └── docs/
     ├── architecture.md
-    └── demo.md
+    ├── demo.md
+    └── images/        screenshots and GIFs used in this README
 ```

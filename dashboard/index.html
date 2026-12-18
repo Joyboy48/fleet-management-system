@@ -868,7 +868,7 @@
             <tr><th>When</th><th>Node</th><th>Alert → Runbook</th><th>State</th><th>Action / Reason</th><th></th></tr>
           </thead>
           <tbody id="heal-rows">
-            <tr><td colspan="6" class="loading">No remediations yet. Stop a node to see one: <code>docker stop node2</code></td></tr>
+            <tr><td colspan="6" class="loading">No remediations yet. Break a node from the <b>Chaos Lab</b> below, or run <code>docker compose exec node2 pkill node_exporter</code></td></tr>
           </tbody>
         </table>
       </div>
@@ -1009,7 +1009,7 @@
       <div class="card-body" style="padding:0;position:relative">
         <!-- Grafana iframe — requires allow_embedding=true + anonymous auth in Grafana -->
         <iframe id="grafana-iframe" class="grafana-frame"
-          src="http://localhost:3001/d/fleet-node-overview?orgId=1&refresh=15s&kiosk&theme=dark"
+          data-src="http://localhost:3001/d/fleet-node-overview?orgId=1&refresh=15s&kiosk&theme=dark"
           title="Grafana — Fleet Node Overview"></iframe>
         <!-- Fallback shown if Grafana isn't running or embedding is blocked -->
         <div class="grafana-fallback" id="grafana-fallback" style="display:none">
@@ -1552,22 +1552,32 @@
     }
 
     // ── Grafana iframe: detect blocked embedding ─────────────────────────────
-    // An iframe blocked by X-Frame-Options never fires onerror — we detect it
-    // by checking if Grafana itself is reachable, and separately checking if the
-    // iframe actually rendered content via a timed load event.
+    // Two signals, because neither is enough on its own:
+    //  - the iframe's load event fires for Grafana's page, but also for the
+    //    browser's own error page when Grafana is down;
+    //  - a no-cors fetch resolves whenever Grafana answers (it sends no CORS
+    //    headers, so a normal fetch would always fail) and rejects when it
+    //    doesn't, but says nothing about the embed.
+    // Grafana answering + frame loaded = Live. A frame that Grafana refuses
+    // (X-Frame-Options) is indistinguishable cross-origin; "Open full" covers it.
     let grafanaLoaded = false;
 
-    document.getElementById('grafana-iframe').addEventListener('load', () => {
-      grafanaLoaded = true;
-      document.getElementById('grafana-status').textContent = 'Live';
-      document.getElementById('grafana-status').style.color = 'var(--green)';
-    });
+    const grafanaIframe = document.getElementById('grafana-iframe');
+    grafanaIframe.addEventListener('load', () => { grafanaLoaded = true; });
+    // Set src only now, so the load event can't fire before the listener exists.
+    grafanaIframe.src = grafanaIframe.dataset.src;
+
+    function setGrafanaStatus(text, color, title = '') {
+      const s = document.getElementById('grafana-status');
+      s.textContent = text;
+      s.style.color = color;
+      s.title = title;
+    }
 
     function showGrafanaFallback() {
       document.getElementById('grafana-iframe').style.display = 'none';
       document.getElementById('grafana-fallback').style.display = 'flex';
-      document.getElementById('grafana-status').textContent = 'Unreachable';
-      document.getElementById('grafana-status').style.color = 'var(--red)';
+      setGrafanaStatus('Unreachable', 'var(--red)');
       // Load prometheus metrics as a fallback table
       loadPromFallback();
     }
@@ -1577,28 +1587,22 @@
       const iframe = document.getElementById('grafana-iframe');
       iframe.style.display = 'block';
       document.getElementById('grafana-fallback').style.display = 'none';
-      document.getElementById('grafana-status').textContent = 'Retrying…';
-      // Reload by re-setting src
-      iframe.src = iframe.src;
+      setGrafanaStatus('Retrying…', '');
+      iframe.src = iframe.dataset.src;
       setTimeout(checkGrafanaLoad, 5000);
     }
 
     function checkGrafanaLoad() {
-      if (!grafanaLoaded) {
-        // iframe fired "load" but the page might have been a login redirect.
-        // We do a quick HEAD to see if Grafana is actually reachable.
-        fetch('http://localhost:3001/api/health', { signal: AbortSignal.timeout(3000) })
-          .then(r => {
-            if (r.ok) {
-              // Grafana is up but embedding may be blocked — show status
-              document.getElementById('grafana-status').textContent = 'Embedding blocked';
-              document.getElementById('grafana-status').style.color = 'var(--yellow)';
-            } else {
-              showGrafanaFallback();
-            }
-          })
-          .catch(() => showGrafanaFallback());
-      }
+      fetch('http://localhost:3001/api/health', { mode: 'no-cors', signal: AbortSignal.timeout(3000) })
+        .then(() => {
+          if (grafanaLoaded) {
+            setGrafanaStatus('Live', 'var(--green)');
+          } else {
+            setGrafanaStatus('Reachable', 'var(--yellow)',
+              'Grafana answers but the panel has not loaded. If it stays blank, enable embedding (GF_SECURITY_ALLOW_EMBEDDING=true) or use "Open full".');
+          }
+        })
+        .catch(() => showGrafanaFallback());
     }
 
     // Check 4 seconds after page load
