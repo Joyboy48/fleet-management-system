@@ -50,12 +50,14 @@ The controller is split into layers. Dependencies only point downwards:
 | | `node_registry` | Thread-safe in-memory node set, written through to `NodeStore`. Allocates ports per host. |
 | | `health_monitor` | Probes nodes in parallel (bounded) on its own thread. Stoppable, with an injectable probe for tests. Reports UP/DOWN transitions. |
 | | `runbook` | Runbook model, `{{node}}`/`{{ip}}`/`{{port}}` templating. |
+| | `chaos` | Chaos experiments: steady-state check, fault injection, hypothesis verdicts, game days. Clock and sleep injectable. |
 | | `remediation_engine` | Turns signals into remediations: matches runbooks, enforces guardrails, applies modes (auto / approve / dry-run), runs actions on a worker thread and measures time to recovery. The clock and executor are injectable for tests. |
 | `infra/` | `node_store` | SQLite persistence with versioned migrations (`PRAGMA user_version`). |
 | | `ssh_executor` | libssh with host key verification, key auth, timeouts, exit codes and output caps. |
 | | `prometheus_targets` | Atomic, serialised updates to Prometheus' `file_sd` file. |
 | | `audit_logger` | Append-only JSON-lines audit trail. |
 | | `metrics` | Prometheus text-format counters and gauges. |
+| | `chaos_loader` | Validates `chaos.json`: explicit targets, known placeholders, ranges. |
 | | `runbook_loader` | Validates and loads `config/runbooks.json`. Fails fast on any error. |
 | | `action_executor` | Runs runbook actions: local via `fork`/`execvp` (no shell, own process group, timeout kills the group), or over SSH. |
 | `api/` | `alert_webhook` | Parses Alertmanager webhook payloads. |
@@ -109,13 +111,39 @@ HealthMonitor (DOWN→UP) / Alertmanager "resolved" ──▶ incident closed, r
 
 ---
 
-## Concurrency
+## Chaos Engine
 
+`core/chaos` runs one experiment at a time on its own worker thread:
+
+```
+steady state? (target UP, least recently disturbed) ── no ──▶ FAILED / refused
+        │ yes
+inject over SSH (fault command from chaos.json)
+        │
+poll every 250 ms ── registry status + remediations created after injection
+        │              └─ timeline: detected, remediation state changes, healthy
+        ▼
+hypothesis  heals:         DOWN → remediation SUCCEEDED → UP within N s
+            stays-healthy: never DOWN for duration_seconds
+        │
+revert (always, also on abort / shutdown) ──▶ PASSED | FAILED | ABORTED
+```
+
+- **Only remediations created after injection count**, so an old fix can't make an experiment pass.
+- **A node that comes back without a successful fix fails** the `heals` hypothesis.
+- **Engine shutdown runs first.** On shutdown the chaos engine stops before the other engines, while SSH still works, so a running fault is reverted.
+- **Faults also revert on the node** after `duration_seconds`.
+- **Clock and sleep are injected**, so the unit tests run whole experiments against a simulated fleet in milliseconds.
+
+---
+
+## Concurrency
 | Thread | What it does |
 |---|---|
 | main | Runs `httplib::Server::listen`, which uses a worker pool for requests |
 | health monitor | One probe cycle every 5s. Probes run on short-lived `std::async` tasks, at most 16 at a time. |
 | remediation worker | Runs queued remediations one at a time, outside the engine lock |
+| chaos worker | Runs queued chaos experiments one at a time (only with `FLEET_CHAOS=1`) |
 | signal | `SIGINT`/`SIGTERM` are blocked in every thread. This thread `sigwait`s for them and stops the server, so nothing runs inside an async signal handler. |
 
 Shared state and how it's protected:
@@ -130,4 +158,4 @@ Every unit test also runs under ThreadSanitizer in CI. It already caught one rea
 
 ## Shutdown
 
-`SIGTERM` → the signal thread calls `server.stop()` → `listen()` returns → `HealthMonitor::stop()` wakes the monitor's sleep and joins it → `RemediationEngine::stop()` joins the worker → the destructors close SQLite. Exit code 0.
+`SIGTERM` → the signal thread calls `server.stop()` → `listen()` returns → `ChaosEngine::stop()` aborts and reverts any running fault → `HealthMonitor::stop()` wakes the monitor's sleep and joins it → `RemediationEngine::stop()` joins the worker → the destructors close SQLite. Exit code 0.

@@ -60,6 +60,8 @@ services:
       FLEET_SSH_KNOWN_HOSTS: /secrets/known_hosts
       FLEET_SSH_HOST_KEY_POLICY: strict        # host keys are pre-provisioned: no trust-on-first-use
       FLEET_RUNBOOKS: /app/deploy/runbooks.json
+      FLEET_CHAOS: "1"                        # demo only: lets the dashboard break nodes on purpose
+      FLEET_CHAOS_FILE: /app/deploy/chaos.json
       FLEET_HEALTH_INTERVAL: "2"
       FLEET_CORS_ORIGIN: http://localhost:${FLEET_HTTP_PORT:-8000}
     volumes:

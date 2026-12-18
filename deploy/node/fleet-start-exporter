@@ -1,11 +1,28 @@
 #!/bin/bash
-# Start node_exporter if it isn't running. Safe to call repeatedly: this is
-# what the controller's restart-exporter runbook runs over SSH.
-set -eu
+# Make sure node_exporter is running AND answering. Safe to call repeatedly:
+# this is what the controller's restart-exporter runbook runs over SSH.
+#
+# "Is the process there?" is not enough: a hung exporter still exists but
+# answers nothing. The freeze-exporter chaos experiment caught exactly that,
+# so health is judged by an actual /metrics request.
+set -euo pipefail
 
-if pgrep -x node_exporter >/dev/null; then
-    echo "node_exporter already running (pid $(pgrep -x node_exporter))"
-    exit 0
+answers() {
+    timeout 2 bash -c '
+        exec 3<>/dev/tcp/127.0.0.1/9100
+        printf "GET /metrics HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3
+        head -c 12 <&3 | grep -q " 200"
+    ' 2>/dev/null
+}
+
+if pid=$(pgrep -x node_exporter); then
+    if answers; then
+        echo "node_exporter already running and answering (pid $pid)"
+        exit 0
+    fi
+    echo "node_exporter (pid $pid) is running but not answering: killing it"
+    pkill -KILL -x node_exporter || true
+    for _ in $(seq 1 50); do pgrep -x node_exporter >/dev/null || break; sleep 0.1; done
 fi
 
 # Fully detached (own session, no inherited fds) so the SSH session that ran
@@ -15,13 +32,11 @@ setsid -f node_exporter --web.listen-address=:9100 \
     </dev/null >>/tmp/node_exporter.log 2>&1
 
 # Report success only once it actually serves metrics.
-i=0
-while [ $i -lt 50 ]; do
-    if pgrep -x node_exporter >/dev/null && (exec 3<>/dev/tcp/127.0.0.1/9100) 2>/dev/null; then
+for _ in $(seq 1 50); do
+    if answers; then
         echo "node_exporter started (pid $(pgrep -x node_exporter))"
         exit 0
     fi
-    i=$((i + 1))
     sleep 0.1
 done
 echo "node_exporter failed to start; last log lines:" >&2

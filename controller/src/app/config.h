@@ -26,6 +26,10 @@ struct Config {
 
     // --- Self-healing ---
     std::string runbooks_path;                         // FLEET_RUNBOOKS (default: controller/config/runbooks.json)
+
+    // --- Chaos (off unless explicitly enabled) ---
+    bool        chaos_enabled = false;                 // FLEET_CHAOS=1
+    std::string chaos_path;                            // FLEET_CHAOS_FILE (default: controller/config/chaos.json)
 };
 
 // Parses the environment. On invalid configuration, writes the reason to

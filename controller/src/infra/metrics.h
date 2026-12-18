@@ -21,6 +21,9 @@ public:
     void record_remediation(const std::string& runbook, const std::string& result);
     void observe_recovery(double seconds);   // alert first seen -> healthy again
 
+    // Chaos
+    void record_chaos(const std::string& fault, const std::string& result);
+
     std::string render() const;
 
 private:
@@ -34,6 +37,7 @@ private:
     double   recovery_sum_   = 0;
     uint64_t recovery_count_ = 0;
     double   recovery_last_  = 0;
+    std::map<std::pair<std::string, std::string>, uint64_t> chaos_;  // (fault, result)
 };
 
 #endif

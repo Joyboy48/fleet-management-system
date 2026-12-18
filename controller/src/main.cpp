@@ -8,11 +8,13 @@
 #include "api/auth_guard.h"
 #include "api/routes.h"
 #include "app/config.h"
+#include "core/chaos.h"
 #include "core/health_monitor.h"
 #include "core/node_registry.h"
 #include "core/remediation_engine.h"
 #include "infra/action_executor.h"
 #include "infra/audit_logger.h"
+#include "infra/chaos_loader.h"
 #include "infra/metrics.h"
 #include "infra/node_store.h"
 #include "infra/prometheus_targets.h"
@@ -24,6 +26,7 @@
 #include <chrono>
 #include <csignal>
 #include <filesystem>
+#include <memory>
 #include <iostream>
 #include <pthread.h>
 #include <string>
@@ -48,6 +51,7 @@ struct Paths {
     std::string audit_log;
     std::string dashboard;
     std::string runbooks;
+    std::string chaos;
 };
 
 // Layout: <root>/controller/controller (binary), <root>/monitoring, <root>/dashboard.
@@ -58,6 +62,7 @@ Paths resolve_paths() {
     p.audit_log = resolve_path("data/audit.log");
     p.dashboard = resolve_path("../dashboard");
     p.runbooks  = resolve_path("config/runbooks.json");
+    p.chaos     = resolve_path("config/chaos.json");
     return p;
 }
 
@@ -185,8 +190,36 @@ int main() {
     });
     monitor.start();
 
+    // ── Chaos ────────────────────────────────────────────────────────────────
+    // Off by default. When on, an invalid or missing experiments file is
+    // fatal: you asked for chaos, so silently running without it is wrong.
+    std::unique_ptr<ChaosEngine> chaos;
+    if (cfg.chaos_enabled) {
+        const std::string chaos_path = cfg.chaos_path.empty() ? paths.chaos : cfg.chaos_path;
+        ChaosConfig chaos_cfg;
+        if (!load_chaos_from_file(chaos_path, chaos_cfg, error)) {
+            std::cerr << "[FATAL] Chaos: " << error << "\n";
+            monitor.stop();
+            remediation.stop();
+            return 1;
+        }
+        std::cout << "[WARN] Chaos mode ENABLED: " << chaos_cfg.faults.size() << " fault(s), targets: "
+                  << (chaos_cfg.all_targets ? std::string("every node") : std::to_string(chaos_cfg.targets.size()) + " node(s)")
+                  << "\n";
+        chaos = std::make_unique<ChaosEngine>(registry, remediation, std::move(chaos_cfg),
+                                              [&executor](const Runbook& rb, const Node& n) { return executor.run(rb, n); });
+        chaos->on_change([&audit, &metrics](const Experiment& e) {
+            if (e.state == ExperimentState::Running && e.timeline.size() > 1) return;   // timeline ticks
+            audit.log_event("chaos", "", "chaos:" + e.fault, e.node, to_string(e.state), e.verdict);
+            if (is_finished(e.state)) metrics.record_chaos(e.fault, to_string(e.state));
+            std::cout << "[CHAOS] " << e.id << " " << e.fault << " on " << (e.node.empty() ? "(auto)" : e.node) << ": "
+                      << to_string(e.state) << (e.verdict.empty() ? "" : " - " + e.verdict) << "\n";
+        });
+        chaos->start();
+    }
+
     httplib::Server server;
-    AppContext ctx{cfg, registry, targets, audit, metrics, auth, remediation};
+    AppContext ctx{cfg, registry, targets, audit, metrics, auth, remediation, chaos.get()};
     register_routes(server, ctx);
 
     // Static dashboard at "/" (API routes take priority).
@@ -211,6 +244,7 @@ int main() {
         pthread_kill(signal_thread.native_handle(), SIGTERM);
     }
     signal_thread.join();
+    if (chaos) chaos->stop();   // first: reverts a running fault while SSH still works
     monitor.stop();
     remediation.stop();
 

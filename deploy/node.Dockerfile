@@ -12,8 +12,8 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 
 COPY --from=exporter /bin/node_exporter /usr/local/bin/node_exporter
 COPY deploy/node/sshd_config /etc/ssh/sshd_config
-COPY deploy/node/fleet-start-exporter deploy/node/entrypoint.sh /usr/local/bin/
-RUN chmod 755 /usr/local/bin/fleet-start-exporter /usr/local/bin/entrypoint.sh
+COPY deploy/node/fleet-start-exporter deploy/node/fleet-chaos deploy/node/entrypoint.sh /usr/local/bin/
+RUN chmod 755 /usr/local/bin/fleet-start-exporter /usr/local/bin/fleet-chaos /usr/local/bin/entrypoint.sh
 
 EXPOSE 22 9100
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

@@ -33,6 +33,7 @@ Open **http://localhost:8000**, then break something and watch the Self-Healing 
 ```bash
 docker compose exec node2 pkill node_exporter   # one node
 docker compose run --rm bench                   # 10 timed failures across the fleet
+docker compose run --rm --entrypoint fleet-gameday bench   # chaos game day + scorecard
 ```
 
 | | URL |
@@ -148,8 +149,55 @@ docker stop node2
 
 ---
 
-## Security
+## Chaos Mode
 
+Self-healing you've never seen fail is self-healing you can't trust. Chaos mode breaks nodes **on purpose** and checks a hypothesis about what happens next:
+
+```
+$ docker compose run --rm --entrypoint fleet-gameday bench
+Game day g-0001 started: kill-exporter, freeze-exporter, cpu-burn
+
+  x-000001 kill-exporter    node1  passed  self-healed in 3.4s (detected 1.4s, fixed 1.7s)
+  x-000002 freeze-exporter  node2  passed  self-healed in 8.1s (detected 4.1s, fixed 6.4s)
+  x-000003 cpu-burn         node3  passed  stayed healthy for 15s under cpu-burn
+
+Scorecard: 3 passed, 0 failed, 0 aborted · average self-heal 5.8s
+```
+
+| Fault | What it does | Hypothesis |
+|---|---|---|
+| `kill-exporter` | Crashes the exporter process | **heals** within 15 s |
+| `freeze-exporter` | Hangs it (`SIGSTOP`): still running, answers nothing | **heals** within 15 s |
+| `cpu-burn` | Every core at 100% | node **stays healthy** |
+
+**It found a real bug on its first run.** The restart runbook checked *"is the process running?"*. A hung exporter is running, so the runbook reported success and left the node down. `freeze-exporter` failed its hypothesis. The runbook now checks that the exporter actually answers `/metrics` and kills it if it doesn't, and the experiment passes.
+
+**How it works:**
+1. **Steady state first.** It only breaks a node that is healthy, choosing the one disturbed longest ago (by an experiment or a remediation).
+2. **Inject the fault** over SSH.
+3. **Watch** the health monitor and the remediation engine, building a timeline: *injected → detected → remediation running → succeeded → healthy*.
+4. **Judge the hypothesis** and record a verdict.
+
+**Safety rails:**
+- **Off by default.** It only runs with `FLEET_CHAOS=1`, and the experiments file must list `targets` explicitly.
+- **Faults are config.** Like runbooks, the API only picks *which* fault runs, never *what* runs.
+- **One experiment at a time.**
+- **The STOP button** (`POST /chaos/abort`) ends the current experiment, cancels the queue and reverts.
+- **Faults undo themselves.** Each timed fault is reverted *on the node* after its duration, so a crashed controller can't leave a node broken (tested by `SIGKILL`ing the controller in the middle of a fault).
+- **Everything is recorded.** Every experiment goes into the audit log and into `fleet_chaos_experiments_total{fault,result}`.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /chaos` | Faults, targets, recent experiments with timelines, last game-day scorecard |
+| `POST /chaos/experiments` | `{"fault": "...", "node": "..."}`. Leave out `node` to pick a target automatically |
+| `POST /chaos/gameday` | Every fault once, each on a different node |
+| `POST /chaos/abort` | Stop now and revert |
+
+The dashboard's **Chaos Lab** panel has a button per fault, *Run game day*, a red **STOP** button, the scorecard and a live timeline for each experiment. Faults for the demo are in [`deploy/chaos.json`](deploy/chaos.json); the node side is [`deploy/node/fleet-chaos`](deploy/node/fleet-chaos).
+
+---
+
+## Security
 The controller can run commands on your machines, so it is locked down by default:
 
 | Protection | Details |
@@ -180,6 +228,8 @@ The controller can run commands on your machines, so it is locked down by defaul
 | `FLEET_ALLOW_SSH_PASSWORD` | off | Set to `1` to allow SSH password auth. |
 | `FLEET_SSH_TIMEOUT` | `30` | Seconds before an SSH command is aborted. |
 | `FLEET_HEALTH_INTERVAL` | `5` | Seconds between health checks (1–300). The compose demo uses `2`. |
+| `FLEET_CHAOS` | off | Set to `1` to enable chaos experiments (the compose demo does). |
+| `FLEET_CHAOS_FILE` | `controller/config/chaos.json` | Chaos experiments. Required when chaos is on; must name its `targets`. |
 | `FLEET_ALLOW_NO_AUTH` | off | Set to `1` to run without an API key (**local development only**). |
 | `FLEET_RUNBOOKS` | `controller/config/runbooks.json` | Self-healing runbooks. If the default file is missing, self-healing is off. If this variable points to a missing file, or the file is invalid, startup stops. |
 
@@ -192,7 +242,7 @@ The controller builds with CMake. `make` in `controller/` is a thin wrapper arou
 ```bash
 cd controller
 make          # build ./controller
-make test     # 108 unit tests (GoogleTest)
+make test     # 127 unit tests (GoogleTest)
 make asan     # unit tests under AddressSanitizer + UndefinedBehaviorSanitizer
 make tsan     # unit tests under ThreadSanitizer
 ```
@@ -210,7 +260,7 @@ docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 bash /src/tests/security_smoke.sh
 | Build + unit tests | Compiles with `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Werror` and runs all unit tests |
 | Sanitizers | Unit tests under ASan+UBSan and under TSan |
 | End-to-end | `tests/security_smoke.sh`: security checks against a real SSH server, plus a live self-healing scenario |
-| Docker demo | `docker compose up --build --wait`, then the benchmark kills 5 exporters and every one must self-heal |
+| Docker demo | `docker compose up --build --wait`, then the benchmark kills 5 exporters and every one must self-heal, then a chaos game day where every hypothesis must hold |
 | Config lint | `promtool`, `amtool` and `docker compose config` on every Prometheus, Alertmanager and compose file |
 
 See [docs/architecture.md](docs/architecture.md) for the module layout and threading model.

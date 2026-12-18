@@ -42,6 +42,7 @@ add_library(fleet_core STATIC
   src/core/health_monitor.cpp
   src/core/runbook.cpp
   src/core/remediation_engine.cpp
+  src/core/chaos.cpp
   src/infra/node_store.cpp
   src/infra/ssh_executor.cpp
   src/infra/prometheus_targets.cpp
@@ -51,6 +52,7 @@ add_library(fleet_core STATIC
   src/infra/action_executor.cpp
   src/api/auth_guard.cpp
   src/api/alert_webhook.cpp
+  src/infra/chaos_loader.cpp
   src/api/routes.cpp
 )
 target_include_directories(fleet_core PUBLIC src)
@@ -89,6 +91,7 @@ if(FLEET_BUILD_TESTS)
     tests/test_remediation_engine.cpp
     tests/test_action_executor.cpp
     tests/test_alert_webhook.cpp
+    tests/test_chaos.cpp
   )
   target_link_libraries(fleet_tests PRIVATE fleet_core SQLite::SQLite3 GTest::gtest_main)
   target_compile_definitions(fleet_tests PRIVATE FLEET_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

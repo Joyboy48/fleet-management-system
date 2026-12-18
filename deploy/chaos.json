@@ -1,0 +1,32 @@
+{
+  "targets": ["*"],
+  "faults": [
+    {
+      "name": "kill-exporter",
+      "description": "The exporter process crashes. Self-healing should restart it.",
+      "ssh_user": "fleet",
+      "inject": "fleet-chaos kill-exporter",
+      "hypothesis": "heals",
+      "within_seconds": 15
+    },
+    {
+      "name": "freeze-exporter",
+      "description": "The exporter hangs: still running, no longer answering. A restart that only checks 'is it running?' is fooled.",
+      "ssh_user": "fleet",
+      "inject": "fleet-chaos freeze-exporter {{duration}}",
+      "revert": "fleet-chaos revert",
+      "duration_seconds": 60,
+      "hypothesis": "heals",
+      "within_seconds": 15
+    },
+    {
+      "name": "cpu-burn",
+      "description": "Every core at 100% for a while. The node should stay healthy under load.",
+      "ssh_user": "fleet",
+      "inject": "fleet-chaos cpu-burn {{duration}}",
+      "revert": "fleet-chaos revert",
+      "duration_seconds": 15,
+      "hypothesis": "stays-healthy"
+    }
+  ]
+}

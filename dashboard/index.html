@@ -349,6 +349,78 @@
     .state-queued, .state-running { background: var(--accent-glow); color: var(--accent); }
     .state-dry_run, .state-skipped { background: var(--surface2); color: var(--muted); }
 
+    /* ── Chaos Lab ────────────────────────────────────────────────────────── */
+    #chaos-section {
+      grid-column: 1 / -1;
+    }
+
+    .chaos-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .chaos-controls button {
+      width: auto;
+      padding: 8px 14px;
+      font-size: 12px;
+    }
+
+    button.btn-stop {
+      background: var(--red);
+      color: #fff;
+      font-weight: 700;
+      margin-left: auto;
+    }
+
+    button:disabled {
+      opacity: .4;
+      cursor: not-allowed;
+    }
+
+    .scorecard {
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 14px;
+      margin-bottom: 14px;
+      font-size: 13px;
+    }
+
+    .experiment {
+      border-bottom: 1px solid var(--border);
+      padding: 10px 0;
+      font-size: 12px;
+    }
+
+    .experiment-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .timeline {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+    }
+
+    .timeline span {
+      font-family: 'Fira Code', monospace;
+      font-size: 11px;
+      background: var(--surface2);
+      border-radius: 4px;
+      padding: 2px 6px;
+      color: var(--muted);
+    }
+
+    .state-passed { background: var(--green-bg); color: var(--green); }
+    .state-pending { background: var(--surface2); color: var(--muted); }
+    .state-aborted { background: var(--yellow-bg); color: var(--yellow); }
+
     /* ── Forms ────────────────────────────────────────────────────────────── */
     .form-group {
       margin-bottom: 14px;
@@ -734,6 +806,7 @@
     <nav class="nav-links">
       <a href="#fleet-section">Fleet Status</a>
       <a href="#heal-section">Self-Healing</a>
+      <a href="#chaos-section">Chaos</a>
       <a href="#ssh-section">SSH</a>
       <a href="#register-section">Register</a>
       <a href="#grafana-section">Grafana</a>
@@ -801,8 +874,24 @@
       </div>
     </section>
 
-    <!-- ── SSH Command ─────────────────────────────────────────────────────────── -->
-    <section class="card" id="ssh-section">
+    <!-- ── Chaos Lab ──────────────────────────────────────────────────────────── -->
+    <section class="card" id="chaos-section">
+      <div class="card-header">
+        <div class="card-title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+          </svg>
+          Chaos Lab
+        </div>
+        <span class="section-badge">GET /chaos</span>
+      </div>
+      <div class="card-body">
+        <div id="chaos-body"><span class="loading">Loading…</span></div>
+      </div>
+    </section>
+
+    <!-- ── SSH Command ─────────────────────────────────────────────────────────── -->    <section class="card" id="ssh-section">
       <div class="card-header">
         <div class="card-title">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -1177,8 +1266,94 @@
       fetchRemediations();
     }
 
-    function startCountdown() {
-      clearInterval(countdownTimer);
+    // ── Chaos Lab ─────────────────────────────────────────────────────────────
+    let chaosTimer = null;
+
+    async function fetchChaos() {
+      const body = document.getElementById('chaos-body');
+      let data;
+      try {
+        const res = await apiFetch('/chaos', { signal: AbortSignal.timeout(4000) });
+        if (!res.ok) return;
+        data = await res.json();
+      } catch (_) { return; }
+
+      if (!data.enabled) {
+        body.innerHTML = '<span class="loading">Chaos mode is off. Start the controller with <code>FLEET_CHAOS=1</code> to break nodes on purpose (the docker-compose demo does).</span>';
+        return;
+      }
+
+      const busy = data.busy;
+      const faultButtons = data.faults.map(f =>
+        `<button class="btn-secondary" title="${escHtml(f.description)} (hypothesis: ${escHtml(f.hypothesis)})"
+           onclick="chaosRun('${escHtml(f.name)}')" ${busy ? 'disabled' : ''}>💥 ${escHtml(f.name)}</button>`).join('');
+
+      let score = '';
+      if (data.gameday) {
+        const g = data.gameday;
+        score = g.finished
+          ? `<div class="scorecard">Game day <code>${escHtml(g.id)}</code>: <b style="color:var(--green)">${g.passed} passed</b>,
+             <b style="color:${g.failed ? 'var(--red)' : 'var(--muted)'}">${g.failed} failed</b>, ${g.aborted} aborted
+             ${g.avg_heal_seconds ? `· average self-heal <b>${g.avg_heal_seconds.toFixed(1)}s</b>` : ''}</div>`
+          : `<div class="scorecard">Game day <code>${escHtml(g.id)}</code> in progress…</div>`;
+      }
+
+      const items = data.experiments.map(e => {
+        const steps = (e.timeline || []).map(ev =>
+          `<span>+${ev.at.toFixed(1)}s ${escHtml(ev.what)}</span>`).join('');
+        return `<div class="experiment">
+          <div class="experiment-head">
+            <code>${escHtml(e.id)}</code>
+            <b>${escHtml(e.fault)}</b> → ${escHtml(e.node || 'auto')}
+            <span class="badge state-${escHtml(e.state)}">${escHtml(e.state)}</span>
+            <span style="color:var(--muted)">${escHtml(e.verdict || 'hypothesis: ' + e.hypothesis)}</span>
+          </div>
+          ${steps ? `<div class="timeline">${steps}</div>` : ''}
+        </div>`;
+      }).join('');
+
+      body.innerHTML = `
+        <div class="chaos-controls">
+          ${faultButtons}
+          <button onclick="chaosGameDay()" ${busy ? 'disabled' : ''}>▶ Run game day</button>
+          <button class="btn-stop" onclick="chaosAbort()" ${busy ? '' : 'disabled'}>■ STOP</button>
+        </div>
+        ${score}
+        ${items || '<span class="loading">No experiments yet. Pick a fault: a healthy node is chosen for you, broken, and watched until it heals.</span>'}`;
+
+      // Poll fast while something is running, so the timeline moves live.
+      clearTimeout(chaosTimer);
+      if (busy) chaosTimer = setTimeout(() => { fetchChaos(); fetchRemediations(); }, 1000);
+    }
+
+    async function chaosPost(path, payload) {
+      const res = await apiFetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload ? JSON.stringify(payload) : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) toast(data.error || `Failed (HTTP ${res.status})`, 'error');
+      fetchChaos();
+      return res.ok ? data : null;
+    }
+
+    async function chaosRun(fault) {
+      const d = await chaosPost('/chaos/experiments', { fault });
+      if (d) toast(`Experiment ${d.id}: ${fault} on the least recently disturbed node`);
+    }
+
+    async function chaosGameDay() {
+      const d = await chaosPost('/chaos/gameday');
+      if (d) toast(`Game day ${d.id} started`);
+    }
+
+    async function chaosAbort() {
+      const d = await chaosPost('/chaos/abort');
+      if (d) toast(d.aborted ? 'Stopped. Faults are being reverted.' : 'Nothing was running');
+    }
+
+    function startCountdown() {      clearInterval(countdownTimer);
       countdown = 5;
       const el = document.getElementById('refresh-countdown');
       countdownTimer = setInterval(() => {
@@ -1186,13 +1361,14 @@
         el.textContent = `Auto-refresh in ${countdown}s`;
         if (countdown <= 0) {
           clearInterval(countdownTimer);
-          Promise.all([fetchNodes(), fetchRemediations()]).then(() => startCountdown());
+          Promise.all([fetchNodes(), fetchRemediations(), fetchChaos()]).then(() => startCountdown());
         }
       }, 1000);
     }
 
     fetchNodes();
     fetchRemediations();
+    fetchChaos();
     startCountdown();
 
     // ── SSH Command ────────────────────────────────────────────────────────────
