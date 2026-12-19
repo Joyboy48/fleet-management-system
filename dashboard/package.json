@@ -2,7 +2,7 @@
   "name": "fleet-dashboard",
   "private": true,
   "version": "2.0.0",
-  "description": "Mission-control web UI for the fleet controller",
+  "description": "Web console for the fleet controller",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,6 +12,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@fontsource/ibm-plex-mono": "^5.3.2",
+    "@fontsource/ibm-plex-sans": "^5.3.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

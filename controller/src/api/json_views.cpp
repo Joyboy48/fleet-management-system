@@ -1,16 +1,25 @@
 #include "api/json_views.h"
 
+#include <cstdio>
 #include <ctime>
 
 using json = nlohmann::json;
 
+// UTC with milliseconds (2026-12-19T18:49:02.418Z): recoveries take a few
+// seconds, so the UI needs sub-second steps to show where the time went.
 std::string iso8601(const std::chrono::system_clock::time_point& tp) {
-    std::time_t t = std::chrono::system_clock::to_time_t(tp);
+    using namespace std::chrono;
+    const auto since = tp.time_since_epoch();
+    const auto secs = floor<seconds>(since);
+    const auto ms = duration_cast<milliseconds>(since - secs).count();
+    std::time_t t = system_clock::to_time_t(system_clock::time_point(secs));
     struct tm tm_buf{};
     gmtime_r(&t, &tm_buf);
     char buf[32];
-    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_buf);
-    return buf;
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &tm_buf);
+    char out[40];
+    std::snprintf(out, sizeof(out), "%s.%03dZ", buf, static_cast<int>(ms));
+    return out;
 }
 
 std::string dump_json(const json& j, int indent) {

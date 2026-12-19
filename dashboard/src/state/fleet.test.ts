@@ -64,10 +64,18 @@ describe('fleet reducer', () => {
 
     s = ev(s, 'remediation', { change: 'state', remediation: rem({ state: 'succeeded' }), summary });
     s = ev(s, 'remediation', { change: 'recovered', remediation: rem({ state: 'succeeded', recovery_seconds: 2.04 }), summary });
-    expect(s.feed[0]).toMatchObject({ kind: 'healed', text: 'node2 healed in 2.0s' });
+    expect(s.feed[0]).toMatchObject({ kind: 'healed', text: 'node2 recovered in 2.0s' });
     expect(s.fx.at(-1)).toMatchObject({ kind: 'healed', node: 'node2' });
     expect(healingByNode(s).node2).toBeUndefined();
     expect(s.summary?.recoveries).toBe(1);
+  });
+
+  it('a recovery only credits the runbook when the runbook worked', () => {
+    const recovered = (over: Partial<Remediation>) =>
+      ev(loaded(), 'remediation', { change: 'recovered', remediation: rem({ recovery_seconds: 3, ...over }), summary }).feed[0];
+    expect(recovered({ state: 'succeeded' })?.detail).toBe('Fixed by restart-exporter, with nobody involved');
+    expect(recovered({ state: 'succeeded', mode: 'approve' })?.detail).toBe('Fixed by restart-exporter');
+    expect(recovered({ state: 'failed' })?.detail).toBe('Came back on its own; restart-exporter did not fix it');
   });
 
   it('polling snapshots produce the same feed as events', () => {
@@ -89,8 +97,8 @@ describe('fleet reducer', () => {
 
     const g = { id: 'g-0001', experiments: ['x-000001'], finished: true, passed: 1, failed: 0, aborted: 0, avg_heal_seconds: 3.2 };
     s = ev(s, 'chaos', { experiment: { ...injectedExp, state: 'passed', verdict: 'self-healed in 3.2s' }, busy: false, gameday: g });
-    expect(s.feed[0]).toMatchObject({ kind: 'chaos-pass', text: 'Game day g-0001: 1 passed, 0 failed, 0 aborted' });
-    expect(s.feed[1]).toMatchObject({ kind: 'chaos-pass', text: 'x-000001 kill-exporter PASSED' });
+    expect(s.feed[0]).toMatchObject({ kind: 'chaos-pass', text: 'Game day finished: 1 of 1 experiments held' });
+    expect(s.feed[1]).toMatchObject({ kind: 'chaos-pass', text: 'kill-exporter on node1: the fleet held up' });
     expect(s.chaos.busy).toBe(false);
     expect(chaosByNode(s).node1).toBeUndefined();
   });

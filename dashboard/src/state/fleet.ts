@@ -132,10 +132,10 @@ function upsertNode(d: Draft, n: Partial<FleetNode> & { name: string; status: No
   d.nodes[n.name] = { ...prev, ...n, since: changed ? now : prev.since };
   if (!changed || !d.ready) return;
   if (n.status === 'DOWN') {
-    feed(d, now, { kind: 'down', node: n.name, text: `${n.name} is DOWN`, detail: 'stopped answering /metrics' });
+    feed(d, now, { kind: 'down', node: n.name, text: `${n.name} stopped answering health checks` });
     fx(d, now, 'down', n.name);
   } else if (n.status === 'UP' && prev.status === 'DOWN') {
-    feed(d, now, { kind: 'up', node: n.name, text: `${n.name} is back UP` });
+    feed(d, now, { kind: 'up', node: n.name, text: `${n.name} is answering again` });
   }
 }
 
@@ -156,13 +156,13 @@ function upsertRemediation(d: Draft, r: Remediation, now: number): void {
     const where = `${r.runbook} on ${r.node}`;
     switch (r.state) {
       case 'pending_approval':
-        feed(d, now, { kind: 'approval', node: r.node, text: `${where} needs approval`, detail: r.alert });
+        feed(d, now, { kind: 'approval', node: r.node, text: `${where} is waiting for approval`, detail: `Raised by ${r.alert}` });
         break;
       case 'running':
-        feed(d, now, { kind: 'heal', node: r.node, text: `Fixing ${r.node}: ${r.runbook}`, detail: `${r.alert} · ${r.mode}` });
+        feed(d, now, { kind: 'heal', node: r.node, text: `Running ${where}`, detail: `Raised by ${r.alert}, ${r.mode === 'auto' ? 'runs automatically' : r.mode === 'approve' ? 'approved' : r.mode}` });
         break;
       case 'succeeded':
-        feed(d, now, { kind: 'heal', node: r.node, text: `${r.runbook} succeeded on ${r.node}`, detail: 'waiting for the node to answer again' });
+        feed(d, now, { kind: 'heal', node: r.node, text: `${where} finished`, detail: 'Waiting for the node to answer again' });
         break;
       case 'failed':
         feed(d, now, { kind: 'heal-failed', node: r.node, text: `${where} failed`, detail: r.reason || undefined });
@@ -183,10 +183,14 @@ function upsertRemediation(d: Draft, r: Remediation, now: number): void {
   if (r.recovery_seconds != null && prev?.recovery_seconds == null) {
     feed(d, now, {
       kind: 'healed', node: r.node,
-      text: `${r.node} healed in ${secs(r.recovery_seconds)}`,
-      detail: `${r.alert} → ${r.runbook}, no human involved`,
+      text: `${r.node} recovered in ${secs(r.recovery_seconds)}`,
+      // Only claim the fix when it worked, and "nobody involved" only when
+      // nobody had to approve it.
+      detail: r.state !== 'succeeded' ? `Came back on its own; ${r.runbook} did not fix it`
+        : r.mode === 'auto' ? `Fixed by ${r.runbook}, with nobody involved`
+        : `Fixed by ${r.runbook}`,
     });
-    fx(d, now, 'healed', r.node, `healed ${secs(r.recovery_seconds)}`);
+    fx(d, now, 'healed', r.node, secs(r.recovery_seconds));
   }
 }
 
@@ -207,16 +211,16 @@ function upsertExperiment(d: Draft, e: Experiment, now: number): void {
   if (!d.ready) return;
 
   if (e.node && injected(e) && !injected(prev)) {
-    feed(d, now, { kind: 'chaos', node: e.node, text: `Chaos: ${e.fault} → ${e.node}`, detail: `${e.id} · hypothesis: ${e.hypothesis}` });
+    feed(d, now, { kind: 'chaos', node: e.node, text: `Injected ${e.fault} into ${e.node}`, detail: e.hypothesis === 'heals' ? 'Expecting the fleet to fix it' : 'Expecting the node to stay healthy' });
     fx(d, now, 'inject', e.node, e.fault);
   }
   if (prev?.state === e.state) return;
   if (e.state === 'passed') {
-    feed(d, now, { kind: 'chaos-pass', node: e.node ?? undefined, text: `${e.id} ${e.fault} PASSED`, detail: e.verdict });
+    feed(d, now, { kind: 'chaos-pass', node: e.node ?? undefined, text: `${e.fault} on ${e.node ?? 'a node'}: the fleet held up`, detail: e.verdict });
   } else if (e.state === 'failed') {
-    feed(d, now, { kind: 'chaos-fail', node: e.node ?? undefined, text: `${e.id} ${e.fault} FAILED`, detail: e.verdict });
+    feed(d, now, { kind: 'chaos-fail', node: e.node ?? undefined, text: `${e.fault} on ${e.node ?? 'a node'}: the fleet did not recover`, detail: e.verdict });
   } else if (e.state === 'aborted') {
-    feed(d, now, { kind: 'info', node: e.node ?? undefined, text: `${e.id} ${e.fault} aborted`, detail: e.verdict });
+    feed(d, now, { kind: 'info', node: e.node ?? undefined, text: `${e.fault} on ${e.node ?? 'a node'} was stopped`, detail: e.verdict });
   }
 }
 
@@ -225,11 +229,11 @@ function setGameday(d: Draft, g: GameDay | null, now: number): void {
   d.chaos.gameday = g;
   if (!d.ready || !g || !g.finished) return;
   if (prev?.id === g.id && prev.finished) return;
-  const avg = g.avg_heal_seconds > 0 ? ` · average heal ${secs(g.avg_heal_seconds)}` : '';
+  const total = g.passed + g.failed + g.aborted;
   feed(d, now, {
     kind: g.failed + g.aborted === 0 ? 'chaos-pass' : 'chaos-fail',
-    text: `Game day ${g.id}: ${g.passed} passed, ${g.failed} failed, ${g.aborted} aborted`,
-    detail: avg ? avg.slice(3) : undefined,
+    text: `Game day finished: ${g.passed} of ${total} experiments held`,
+    detail: g.avg_heal_seconds > 0 ? `Average recovery ${secs(g.avg_heal_seconds)}` : undefined,
   });
 }
 
@@ -310,8 +314,8 @@ function applyEvent(d: Draft, event: string, data: unknown, now: number): void {
       const e = data as CommandEvent;
       feed(d, now, {
         kind: 'ssh', node: e.node,
-        text: `${e.user}@${e.node} $ ${e.command}`,
-        detail: e.ok ? `exit ${e.exit_status}` : 'ssh failed',
+        text: `${e.user}@${e.node}: ${e.command}`,
+        detail: e.ok ? `Exited with ${e.exit_status}` : 'The SSH connection failed',
       });
       fx(d, now, 'ssh', e.node, e.command);
       break;
