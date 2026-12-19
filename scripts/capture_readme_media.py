@@ -33,7 +33,7 @@ DASHBOARD = "http://localhost:8000"         # what the browser opens, as a user 
 OUT = "docs/images"
 KEY = open("/secrets/api_key").read().strip()
 WIDTH = 1440
-BG = (3, 5, 10)                             # the UI's background colour
+BG = (32, 35, 38)                           # the UI's background colour
 
 
 def api(method, path, body=None):
@@ -121,9 +121,9 @@ def open_dashboard(p, height):
     page.goto(DASHBOARD + "/")
     page.evaluate("k => sessionStorage.setItem('fleet_api_key', k)", KEY)
     page.reload()
-    page.wait_for_selector("g.node", timeout=20000)
+    page.wait_for_selector(".plate", timeout=20000)
     page.wait_for_selector(".conn--ok", timeout=20000)   # live event stream connected
-    page.wait_for_timeout(6000)                          # metrics and a few probe pulses
+    page.wait_for_timeout(6000)                          # metrics and a few probes
     return browser, page
 
 
@@ -148,7 +148,7 @@ def save_gif(frames, path, ms=500, hold_last=6):
         padded.append(canvas)
     frames = padded + [padded[-1]] * hold_last
     # One palette for the whole GIF, built from frames spread across it, so
-    # the rare colours (a red DOWN, the violet chaos beam) get entries too
+    # the rare colours (a red DOWN plate, the chaos hatch) get entries too
     # and colours don't shift from frame to frame.
     sample = padded[:: max(1, len(padded) // 8)]
     strip = Image.new("RGB", (w, h * len(sample)))
@@ -170,17 +170,17 @@ def record(page, seconds, every, **kw):
 
 
 def top_row_bottom(page):
-    """Bottom edge of the fleet map: the top bar plus the map and live feed."""
-    box = page.locator(".panel--map").bounding_box()
-    return int(box["y"] + box["height"] + 16)
+    """Bottom edge of the top row: the header, the rack and the incidents."""
+    box = page.locator(".region--rack").bounding_box()
+    return int(box["y"] + box["height"])
 
 
 def stills(browser, page):
-    # The hero shot is the UI mid game day: a fault going in, the feed full
-    # of incidents and fixes, ABORT lit.
+    # The hero shot is the console mid game day: a node under chaos in the
+    # rack, earlier incidents with their recovery times, the activity log.
     api("POST", "/chaos/gameday")
-    wait_until(lambda: running("cpu-burn"), timeout=90)
-    page.wait_for_timeout(2500)
+    wait_until(lambda: running("freeze-exporter"), timeout=90)
+    page.wait_for_timeout(5000)
     page.screenshot(path=f"{OUT}/dashboard.png")
     print(f"wrote {OUT}/dashboard.png")
     wait_until(not_busy)
@@ -193,8 +193,8 @@ def stills(browser, page):
 
 
 def heal(page):
-    """Kill node2's exporter and watch the fleet bring it back: the map, the
-    live feed and the top bar's MTTR."""
+    """Kill node2's exporter and watch the fleet bring it back: the rack, the
+    incident with its recovery time, and the header."""
     bottom = top_row_bottom(page)
     frames = [shot(page, clip_bottom=bottom, width=1100)] * 3
     api("POST", "/chaos/experiments", {"fault": "kill-exporter", "node": "node2"})
@@ -206,7 +206,7 @@ def heal(page):
 
 
 def chaos(page):
-    """A whole game day, sped up: the full mission-control view."""
+    """A whole game day, sped up: the whole console."""
     api("POST", "/chaos/gameday")
     frames = record(page, 42, every=1.0, width=1000)
     wait_until(not_busy)

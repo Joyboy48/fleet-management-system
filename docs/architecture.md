@@ -15,7 +15,7 @@
                                    │ HTTP REST API (X-API-Key)
                ┌───────────────────┼───────────────────┐
                ▼                   ▼                   ▼
-       Mission-control UI      Prometheus          SSH Targets
+       Web console             Prometheus          SSH Targets
       (React, live /events)    (:9090)           (registered nodes only)
                │                   │
                │          file_sd_configs
@@ -100,7 +100,7 @@ ChaosEngine ─ on_change ────────────▶ chaos         
 `dashboard/` is a Vite + React + TypeScript app. The controller serves its build (`dashboard/dist`).
 
 - `src/api/` holds the REST client, the SSE parser and the reconnecting stream (backoff up to 15 s).
-- `src/state/fleet.ts` is a **pure reducer**: REST snapshots and live events go in, and nodes, remediations, experiments, the activity feed and short-lived map effects come out. It has no I/O, so Vitest covers it directly.
+- `src/state/fleet.ts` is a **pure reducer**: REST snapshots and live events go in, and nodes, remediations, experiments, the activity feed and short-lived rack effects come out. It has no I/O, so Vitest covers it directly.
 - If the stream drops, the UI polls every 3 s until it's back. While it's live, it still does a full refresh every 30 s as a safety net.
 
 ---

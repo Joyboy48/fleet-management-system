@@ -38,7 +38,7 @@ export function KeyDialog({ initial, rejected, onSave, onClose }: {
           <code>controller/data/.api_key</code>. Kept in this tab only (sessionStorage).
         </p>
         <div className="form-actions">
-          {onClose && <button type="button" className="btn btn--ghost" onClick={onClose}>Cancel</button>}
+          {onClose && <button type="button" className="btn" onClick={onClose}>Cancel</button>}
           <button className="btn btn--primary" disabled={!key.trim()}>Connect</button>
         </div>
       </form>
@@ -63,7 +63,7 @@ export function RegisterDialog({ api, onDone, onClose }: {
     setError('');
     try {
       const r = await api.register(name.trim(), ip.trim(), Number(port));
-      onDone(`${r.name} registered on port ${r.port}`);
+      onDone(`Added ${r.name}. Its first health check runs now.`);
       onClose();
     } catch (err) {
       setError((err as Error).message);
@@ -73,7 +73,7 @@ export function RegisterDialog({ api, onDone, onClose }: {
   }
 
   return (
-    <Modal title="Register a node" onClose={onClose}>
+    <Modal title="Add a node" onClose={onClose}>
       <form onSubmit={submit} className="form">
         {error && <p className="alert">{error}</p>}
         <label>Name<input value={name} onChange={(e) => setName(e.target.value)} placeholder="node6" autoFocus required /></label>
@@ -83,8 +83,8 @@ export function RegisterDialog({ api, onDone, onClose }: {
         </div>
         <p className="muted small">The node must run node_exporter. The controller probes it right away and Prometheus starts scraping it.</p>
         <div className="form-actions">
-          <button type="button" className="btn btn--ghost" onClick={onClose}>Cancel</button>
-          <button className="btn btn--primary" disabled={busy || !name || !ip}>Register</button>
+          <button type="button" className="btn" onClick={onClose}>Cancel</button>
+          <button className="btn btn--primary" disabled={busy || !name || !ip}>Add node</button>
         </div>
       </form>
     </Modal>

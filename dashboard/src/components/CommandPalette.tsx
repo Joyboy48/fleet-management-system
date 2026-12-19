@@ -48,7 +48,7 @@ export function CommandPalette({ commands, onClose }: Props) {
     <div className="overlay" onMouseDown={onClose}>
       <div className="palette" onMouseDown={(e) => e.stopPropagation()} onKeyDown={onKey} role="dialog" aria-label="Command palette">
         <input ref={input} className="palette-input" value={q} onChange={(e) => setQ(e.target.value)}
-               placeholder="Break a node, open a node, run a game day…" aria-label="Search commands" />
+               placeholder="Open a node, run an experiment, add a node" aria-label="Search commands" />
         <ul className="palette-list" role="listbox">
           {shown.length === 0 && <li className="palette-empty">No matching command</li>}
           {shown.map((c, i) => {
@@ -66,7 +66,7 @@ export function CommandPalette({ commands, onClose }: Props) {
             );
           })}
         </ul>
-        <div className="palette-foot"><kbd>↑</kbd><kbd>↓</kbd> move · <kbd>Enter</kbd> run · <kbd>Esc</kbd> close</div>
+        <div className="palette-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> to move</span><span><kbd>Enter</kbd> to run</span><span><kbd>Esc</kbd> to close</span></div>
       </div>
     </div>
   );

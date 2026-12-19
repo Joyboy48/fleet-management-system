@@ -1,63 +1,65 @@
-import { useState } from 'react';
-import { clock, cx } from '../lib/format';
+import { clock } from '../lib/format';
 import type { FeedItem, FeedKind } from '../state/fleet';
 
-const ICON: Record<FeedKind, string> = {
-  down: '▼', up: '▲', joined: '＋', left: '－',
-  heal: '⟳', healed: '✓', 'heal-failed': '✕', approval: '?', info: '·',
-  chaos: '⚡', 'chaos-pass': '✓', 'chaos-fail': '✕',
-  ssh: '$',
+// Everything the controller did or saw, newest first, as a plain log.
+
+const TONE: Record<FeedKind, string> = {
+  down: 'down', up: 'ok', joined: 'ok', left: '',
+  heal: 'fix', healed: 'ok', 'heal-failed': 'bad', approval: 'fix', info: '',
+  chaos: 'chaos', 'chaos-pass': 'ok', 'chaos-fail': 'bad',
+  ssh: 'ssh',
 };
 
-type Filter = 'all' | 'incidents' | 'chaos' | 'ssh';
-const MATCH: Record<Filter, (k: FeedKind) => boolean> = {
-  all: () => true,
-  incidents: (k) => ['down', 'up', 'heal', 'healed', 'heal-failed', 'approval'].includes(k),
-  chaos: (k) => k.startsWith('chaos'),
-  ssh: (k) => k === 'ssh',
-};
+export type Filter = 'all' | 'incidents' | 'chaos' | 'commands';
+const FILTERS: { key: Filter; label: string; match: (k: FeedKind) => boolean }[] = [
+  { key: 'all', label: 'All', match: () => true },
+  { key: 'incidents', label: 'Incidents', match: (k) => ['down', 'up', 'heal', 'healed', 'heal-failed', 'approval'].includes(k) },
+  { key: 'chaos', label: 'Chaos', match: (k) => k.startsWith('chaos') },
+  { key: 'commands', label: 'Commands', match: (k) => k === 'ssh' },
+];
+
+export function ActivityFilter({ value, onChange }: { value: Filter; onChange: (f: Filter) => void }) {
+  return (
+    <div className="segmented" role="tablist" aria-label="Show">
+      {FILTERS.map((f) => (
+        <button key={f.key} role="tab" aria-selected={value === f.key} onClick={() => onChange(f.key)}>{f.label}</button>
+      ))}
+    </div>
+  );
+}
 
 interface Props {
   items: FeedItem[];
+  filter: Filter;
   onSelectNode: (name: string) => void;
 }
 
-export function ActivityFeed({ items, onSelectNode }: Props) {
-  const [filter, setFilter] = useState<Filter>('all');
-  const shown = items.filter((i) => MATCH[filter](i.kind));
+export function ActivityFeed({ items, filter, onSelectNode }: Props) {
+  const match = FILTERS.find((f) => f.key === filter)!.match;
+  const shown = items.filter((i) => match(i.kind));
+  if (shown.length === 0) {
+    return (
+      <p className="empty">
+        {filter === 'commands'
+          ? 'No commands yet. Open a node and run one from its terminal.'
+          : 'Nothing has happened since this page opened. Node failures, fixes, experiments and commands appear here as they happen.'}
+      </p>
+    );
+  }
   return (
-    <section className="panel feed">
-      <header className="panel-head">
-        <h2>Live feed</h2>
-        <div className="chips" role="tablist">
-          {(Object.keys(MATCH) as Filter[]).map((f) => (
-            <button key={f} role="tab" aria-selected={filter === f} className={cx('chip', filter === f && 'chip--on')} onClick={() => setFilter(f)}>
-              {f}
-            </button>
-          ))}
-        </div>
-      </header>
-      <ol className="feed-list" aria-live="polite">
-        {shown.length === 0 && (
-          <li className="feed-empty">
-            Quiet. Break something from the <b>Chaos Lab</b> and watch the fleet fix it.
-          </li>
-        )}
-        {shown.map((i) => (
-          <li key={i.id} className={cx('feed-item', `feed-item--${i.kind}`)}>
-            <span className="feed-icon" aria-hidden>{ICON[i.kind]}</span>
-            <div className="feed-body">
-              <div className="feed-text">
-                {i.node ? (
-                  <button className="link-btn" onClick={() => onSelectNode(i.node!)}>{i.text}</button>
-                ) : i.text}
-              </div>
-              {i.detail && <div className="feed-detail">{i.detail}</div>}
-            </div>
-            <time className="feed-time">{clock(i.at)}</time>
-          </li>
-        ))}
-      </ol>
-    </section>
+    <ol className="log" aria-live="polite">
+      {shown.map((i) => (
+        <li key={i.id}>
+          <time>{clock(i.at)}</time>
+          <i className={`tone tone--${TONE[i.kind]}`} aria-hidden />
+          <span>
+            {i.kind === 'ssh' ? <span className="cmd">{i.text}</span> : i.node ? (
+              <button className="link" onClick={() => onSelectNode(i.node!)}>{i.text}</button>
+            ) : i.text}
+            {i.detail && <span className="detail">{i.detail}</span>}
+          </span>
+        </li>
+      ))}
+    </ol>
   );
 }

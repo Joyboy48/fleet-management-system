@@ -1,93 +1,67 @@
-import type { RemediationSummary, GameDay } from '../api/types';
-import { cx, secs, utcClock } from '../lib/format';
+import type { RemediationSummary } from '../api/types';
+import { cx, secs } from '../lib/format';
 import type { Connection } from '../state/useFleet';
 
 const CONNECTION: Record<Connection, { label: string; tone: string; title: string }> = {
-  live:         { label: 'LIVE',         tone: 'ok',   title: 'Streaming events from the controller (GET /events)' },
-  polling:      { label: 'POLLING',      tone: 'warn', title: 'Event stream down: refreshing every 3 s while it reconnects' },
-  connecting:   { label: 'CONNECTING',   tone: 'warn', title: 'Opening the event stream' },
-  reconnecting: { label: 'RECONNECTING', tone: 'warn', title: 'Lost the controller: retrying' },
-  unauthorized: { label: 'LOCKED',       tone: 'bad',  title: 'The API key was rejected' },
-  'no-key':     { label: 'NO KEY',       tone: 'bad',  title: 'Enter the API key to connect' },
+  live:         { label: 'Live',            tone: 'ok',   title: 'Changes arrive as they happen (GET /events)' },
+  polling:      { label: 'Refreshing',      tone: 'warn', title: 'Live updates are down, so the page refreshes every 3 seconds while it reconnects' },
+  connecting:   { label: 'Connecting',      tone: 'warn', title: 'Opening the live connection to the controller' },
+  reconnecting: { label: 'Reconnecting',    tone: 'warn', title: 'Lost the controller, retrying' },
+  unauthorized: { label: 'Key rejected',    tone: 'bad',  title: 'The controller rejected the API key' },
+  'no-key':     { label: 'Not connected',   tone: 'bad',  title: 'Enter the API key to connect' },
 };
 
 interface Props {
   connection: Connection;
   up: number;
+  down: number;
   total: number;
+  fixing: number;
   summary: RemediationSummary | null;
-  gameday: GameDay | null;
-  now: number;
   grafanaUrl?: string;
   onPalette: () => void;
   onKey: () => void;
 }
 
+// One sentence that answers "is everything OK?"
+function Headline({ up, down, total, fixing, summary }: Pick<Props, 'up' | 'down' | 'total' | 'fixing' | 'summary'>) {
+  if (total === 0) return <span>No nodes registered yet.</span>;
+  const checking = total - up - down;   // not probed yet: neither up nor down
+  return (
+    <span>
+      {down > 0
+        ? <><span className="bad">{down} of {total} nodes down</span>.</>
+        : checking > 0 ? <b>{up} of {total} nodes healthy.</b> : <b>All {total} nodes healthy.</b>}
+      {checking > 0 && <> {checking} being checked.</>}
+      {fixing > 0 && <> <span className="warn">{fixing} being fixed.</span></>}
+      {summary && summary.recoveries > 0 && (
+        <> {summary.succeeded} fixed automatically so far, last recovery took {secs(summary.last_recovery_seconds)}.</>
+      )}
+      {summary && summary.pending_approval > 0 && <> <span className="warn">{summary.pending_approval} waiting for approval.</span></>}
+    </span>
+  );
+}
+
 export function TopBar(p: Props) {
   const c = CONNECTION[p.connection];
-  const allUp = p.total > 0 && p.up === p.total;
   return (
-    <header className="topbar">
-      <div className="brand">
-        <svg viewBox="0 0 32 32" className="brand-mark" aria-hidden>
-          <polygon points="16,2 28,9 28,23 16,30 4,23 4,9" />
-          <circle cx="16" cy="16" r="4" />
+    <header className="header">
+      <div className="wordmark">
+        <svg viewBox="0 0 22 22" aria-hidden>
+          <rect x="1.5" y="3" width="19" height="5" rx="1" />
+          <rect x="1.5" y="10" width="19" height="5" rx="1" />
+          <circle cx="5" cy="5.5" r="1.3" />
+          <circle cx="5" cy="12.5" r="1.3" />
+          <rect x="1.5" y="17" width="19" height="2" rx="1" />
         </svg>
-        <div>
-          <div className="brand-name">FLEET<span>//</span>CONTROL</div>
-          <div className="brand-sub">self-healing linux fleet</div>
-        </div>
+        Fleet
       </div>
-
-      <div className={cx('conn', `conn--${c.tone}`)} title={c.title}>
-        <i className="conn-dot" />
-        {c.label}
-      </div>
-
-      <div className="kpis">
-        <div className="kpi">
-          <div className="kpi-label">Fleet</div>
-          <div className={cx('kpi-value', allUp ? 'ok' : p.total ? 'bad' : 'dim')}>
-            {p.up}<span className="dim">/{p.total}</span> <small>UP</small>
-          </div>
-        </div>
-        <div className="kpi">
-          <div className="kpi-label">Auto-fixed</div>
-          <div className="kpi-value">{p.summary?.succeeded ?? 0}</div>
-        </div>
-        <div className="kpi">
-          <div className="kpi-label">MTTR last · avg</div>
-          <div className="kpi-value">
-            {p.summary?.recoveries ? secs(p.summary.last_recovery_seconds) : '—'}
-            <span className="dim"> · {p.summary?.recoveries ? secs(p.summary.avg_recovery_seconds) : '—'}</span>
-          </div>
-        </div>
-        <div className="kpi">
-          <div className="kpi-label">Needs approval</div>
-          <div className={cx('kpi-value', (p.summary?.pending_approval ?? 0) > 0 && 'warn')}>{p.summary?.pending_approval ?? 0}</div>
-        </div>
-        <div className="kpi">
-          <div className="kpi-label">Last game day</div>
-          <div className="kpi-value">
-            {p.gameday && !p.gameday.finished ? (
-              <span className="warn">running…</span>
-            ) : p.gameday ? (
-              <>
-                <span className={p.gameday.failed + p.gameday.aborted ? 'bad' : 'ok'}>{p.gameday.passed}</span>
-                <span className="dim">/{p.gameday.experiments.length} passed</span>
-              </>
-            ) : <span className="dim">—</span>}
-          </div>
-        </div>
-      </div>
-
-      <div className="topbar-actions">
-        <div className="clock" title="UTC">{utcClock(p.now)} <span>UTC</span></div>
-        {p.grafanaUrl && <a className="btn btn--ghost" href={p.grafanaUrl} target="_blank" rel="noreferrer noopener">Grafana ↗</a>}
-        <button className="btn btn--ghost" onClick={p.onKey} title="API key">🔑</button>
-        <button className="btn btn--palette" onClick={p.onPalette}>
-          <span>Command</span> <kbd>Ctrl</kbd><kbd>K</kbd>
-        </button>
+      <span className={cx('conn', `conn--${c.tone}`)} title={c.title}><i />{c.label}</span>
+      <div className="headline"><Headline up={p.up} down={p.down} total={p.total} fixing={p.fixing} summary={p.summary} /></div>
+      <div className="header-actions">
+        <button className="btn btn--quiet" onClick={p.onPalette}>Commands <kbd>Ctrl</kbd><kbd>K</kbd></button>
+        {p.grafanaUrl && <a className="btn btn--quiet" href={p.grafanaUrl} target="_blank" rel="noreferrer noopener">Grafana</a>}
+        <button className="btn btn--quiet" onClick={p.onKey}>API key</button>
       </div>
     </header>
   );

@@ -95,6 +95,7 @@ if(FLEET_BUILD_TESTS)
     tests/test_alert_webhook.cpp
     tests/test_chaos.cpp
     tests/test_event_bus.cpp
+    tests/test_json_views.cpp
   )
   target_link_libraries(fleet_tests PRIVATE fleet_core SQLite::SQLite3 GTest::gtest_main)
   target_compile_definitions(fleet_tests PRIVATE FLEET_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

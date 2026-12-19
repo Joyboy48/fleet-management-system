@@ -29,10 +29,10 @@ All you need is Docker.
 ```bash
 git clone https://github.com/Joyboy48/fleet-management-system && cd fleet-management-system
 docker compose up -d --build --wait          # controller, 5 nodes, Prometheus, Alertmanager, Grafana
-docker compose exec controller cat /secrets/api_key   # paste into the dashboard's 🔑 button
+docker compose exec controller cat /secrets/api_key   # paste it in when the console asks
 ```
 
-Open **http://localhost:8000** for the mission-control UI, then break something and watch the fleet fix itself live (or press <kbd>Ctrl</kbd>+<kbd>K</kbd> and type *break*):
+Open **http://localhost:8000** for the console, then break something and watch the fleet fix itself live (or press <kbd>Ctrl</kbd>+<kbd>K</kbd> and type *break node2*):
 
 ```bash
 docker compose exec node2 pkill node_exporter   # one node
@@ -110,25 +110,25 @@ Both feed the **remediation engine**. It matches the alert to a runbook, applies
 | Component | Technology | Role |
 |---|---|---|
 | Fleet controller | C++17, cpp-httplib, libssh, SQLite | REST API, health monitor, remediation and chaos engines, SSH executor |
-| Mission-control UI | React 19 + TypeScript + Vite, served by the controller | Live fleet map, incident feed, Chaos Lab, self-healing, per-node SSH terminal and metrics, command palette |
+| Web console | React 19 + TypeScript + Vite, served by the controller | Live rack view, incidents with recovery traces, chaos experiments, activity log, per-node SSH terminal and metrics, command palette |
 | Nodes | Docker, node_exporter, OpenSSH | Simulated Linux hosts |
 | Prometheus + Alertmanager | Prometheus 2.x | Metrics, alert rules, webhook to the controller |
 | Grafana | Grafana (auto-provisioned) | Metrics dashboards |
 
 More detail, including threads, locking and shutdown order: [docs/architecture.md](docs/architecture.md).
 
-## Mission control
+## The console
 
-![The mission-control UI during a game day: the fleet map with a chaos beam into node3, the live incident feed, the Chaos Lab with the ABORT button lit, and the self-healing panel with recovery times](docs/images/dashboard.png)
+![The console during a game day: node2 in the rack under a freeze-exporter fault with its runbook running, the incident list with recovery times, the chaos experiments and the activity log](docs/images/dashboard.png)
 
-The UI is a React + TypeScript app that the controller serves at `/`. It doesn't poll: the controller pushes every change over **Server-Sent Events** (`GET /events`) as it happens.
+The UI is a React + TypeScript app that the controller serves at `/`. It doesn't poll: the controller pushes every change over **Server-Sent Events** (`GET /events`) as it happens. The header always says in one sentence how the fleet is doing.
 
-- **Fleet map:** the controller in the middle and every node around it. Each health probe travels out and back as a pulse. A node that goes down turns red and shakes, self-healing shows as an amber beam, a chaos fault as a violet one, and a recovery ends in a green burst with the measured time.
-- **Live feed:** every incident, fix, experiment and SSH command, newest first, with filters.
-- **Chaos Lab:** one card per fault, *Run game day*, a big **ABORT** button, a live stepper and countdown for the running experiment, and the scorecard.
-- **Self-healing:** auto-fixed / awaiting approval / failed / mean time to recovery, plus Approve and Reject for runbooks in `approve` mode.
-- **Node drawer** (click a node): CPU and memory sparklines from Prometheus, an SSH terminal with history, one-click faults for that node, and its incident history.
-- **Command palette** (<kbd>Ctrl</kbd>+<kbd>K</kbd>): open any node, inject any fault into any node, run a game day, abort, register a node.
+- **Rack:** every node is a plate in a server rack, with a status LED that blinks on each health probe, live CPU and memory, and what it's doing right now. Colour only ever means state: green healthy, red down, amber being fixed, a lavender hatch for a chaos fault.
+- **Incidents:** fixed automatically, mean recovery, waiting for approval and failed fixes. Each incident shows where its recovery time went (waiting, running the runbook, the node coming back), plus Approve and Reject for runbooks in `approve` mode.
+- **Chaos experiments:** each fault with what it does and what should happen, *Run game day*, *Stop experiment*, a live step list for the running experiment, and the results.
+- **Activity:** every incident, fix, experiment and SSH command, newest first, with filters.
+- **Node drawer** (click a node): CPU and memory over 15 minutes from Prometheus, an SSH terminal with history, one-click faults for that node, and its incident history.
+- **Command palette** (<kbd>Ctrl</kbd>+<kbd>K</kbd>): open any node, inject any fault into any node, run a game day, stop it, add a node.
 
 If the event stream drops, the UI says so, falls back to polling, and reconnects on its own. On reconnect it resumes from the last event it saw (`Last-Event-ID`).
 
@@ -164,7 +164,7 @@ If the event stream drops, the UI says so, falls back to polling, and reconnects
 
 | Service | URL | Credentials |
 |---|---|---|
-| Web Dashboard | http://localhost:8000/ | API key (🔑 button) |
+| Web Dashboard | http://localhost:8000/ | API key (asked on first visit) |
 | Fleet Controller API | http://localhost:8000 | `X-API-Key` header |
 | Prometheus | http://localhost:9090 | — |
 | Alertmanager | http://localhost:9093 | — |
@@ -227,7 +227,7 @@ docker stop node2
 
 Self-healing you've never seen fail is self-healing you can't trust. Chaos mode breaks nodes **on purpose** and checks a hypothesis about what happens next:
 
-![A game day in the mission-control UI: kill-exporter, freeze-exporter and cpu-burn hit three different nodes one after another, the map and live feed show each failure and fix, and the Chaos Lab ends on a 3 passed scorecard](docs/images/chaos-gameday.gif)
+![A game day in the console: kill-exporter, freeze-exporter and cpu-burn hit three different nodes one after another, the rack and activity log show each failure and fix, and the results end on 3 of 3 held](docs/images/chaos-gameday.gif)
 
 ```
 $ docker compose run --rm --entrypoint fleet-gameday bench
@@ -258,7 +258,7 @@ Scorecard: 3 passed, 0 failed, 0 aborted · average self-heal 5.8s
 - **Off by default.** It only runs with `FLEET_CHAOS=1`, and the experiments file must list `targets` explicitly.
 - **Faults are config.** Like runbooks, the API only picks *which* fault runs, never *what* runs.
 - **One experiment at a time.**
-- **The ABORT button** (`POST /chaos/abort`) ends the current experiment, cancels the queue and reverts.
+- **Stop experiment** (`POST /chaos/abort`) ends the current experiment, cancels the queue and reverts.
 - **Faults undo themselves.** Each timed fault is reverted *on the node* after its duration, so a crashed controller can't leave a node broken (tested by `SIGKILL`ing the controller in the middle of a fault).
 - **Everything is recorded.** Every experiment goes into the audit log and into `fleet_chaos_experiments_total{fault,result}`.
 
@@ -269,7 +269,7 @@ Scorecard: 3 passed, 0 failed, 0 aborted · average self-heal 5.8s
 | `POST /chaos/gameday` | Every fault once, each on a different node |
 | `POST /chaos/abort` | Stop now and revert |
 
-The UI's **Chaos Lab** panel has a card per fault, *Run game day*, a red **ABORT** button, the scorecard and a live timeline for each experiment. Any node's drawer can also break that one node. Faults for the demo are in [`deploy/chaos.json`](deploy/chaos.json); the node side is [`deploy/node/fleet-chaos`](deploy/node/fleet-chaos).
+The console's **Chaos experiments** section lists each fault with its expected outcome, *Run game day*, *Stop experiment*, the results and a live step list for each experiment. Any node's drawer can also break that one node. Faults for the demo are in [`deploy/chaos.json`](deploy/chaos.json); the node side is [`deploy/node/fleet-chaos`](deploy/node/fleet-chaos).
 
 ---
 
@@ -321,7 +321,7 @@ The controller builds with CMake. `make` in `controller/` is a thin wrapper arou
 ```bash
 cd controller
 make          # build ./controller
-make test     # 138 unit tests (GoogleTest)
+make test     # 139 unit tests (GoogleTest)
 make asan     # unit tests under AddressSanitizer + UndefinedBehaviorSanitizer
 make tsan     # unit tests under ThreadSanitizer
 ```
@@ -437,7 +437,7 @@ What the UI needs to know: `prometheus_url`, `grafana_url`, `health_interval_sec
 ## Technologies
 
 - **C++17 + CMake** — Fleet Controller (REST API + health monitor + SSH executor)
-- **React 19 + TypeScript + Vite** — Mission-control UI, live over Server-Sent Events
+- **React 19 + TypeScript + Vite** — the web console, live over Server-Sent Events
 - **SQLite** — Node registry with versioned schema migrations
 - **GoogleTest + sanitizers + GitHub Actions** — Unit tests, ASan/UBSan/TSan, CI
 - **Docker** — Simulated Linux nodes running Prometheus Node Exporter
@@ -486,10 +486,10 @@ fleet-management-system/
 │       │   ├── datasources/prometheus.yml
 │       │   └── dashboards/dashboard.yml
 │       └── dashboards/fleet_overview.json
-├── dashboard/           mission-control UI (React + TypeScript + Vite)
+├── dashboard/           web console (React + TypeScript + Vite)
 │   ├── src/api/         REST client, SSE parser, reconnecting event stream
 │   ├── src/state/       fleet reducer (pure, unit-tested), hooks, Prometheus metrics
-│   ├── src/components/  FleetMap, ActivityFeed, ChaosLab, Remediations,
+│   ├── src/components/  Rack, Incidents, ChaosLab, ActivityFeed,
 │   │                    NodeDrawer, CommandPalette, TopBar, dialogs
 │   └── dist/            build output served by the controller (git-ignored)
 ├── scripts/
