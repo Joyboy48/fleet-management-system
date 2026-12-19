@@ -36,3 +36,7 @@ controller/data/*.db-journal
 controller/data/audit.log
 controller/data/.api_key
 *.tmp
+
+# Web UI (dashboard/): dependencies and build output
+dashboard/node_modules/
+dashboard/dist/

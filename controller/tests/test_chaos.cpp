@@ -335,6 +335,34 @@ TEST_F(ChaosFixture, GameDayRunsEveryFaultAndScoresIt) {
     EXPECT_EQ(nodes.size(), 3u);   // each fault on a different node
 }
 
+TEST_F(ChaosFixture, ListenerSeesTheFinalStateWithTheLastVerdict) {
+    // The UI is driven by these notifications: the one carrying the last
+    // verdict must already show the engine idle and the scorecard filled in,
+    // or the UI would show "running" forever.
+    make();
+    struct Seen { std::string id; bool finished, busy, day_finished; int day_passed; };
+    std::vector<Seen> seen;
+    chaos->on_change([&](const Experiment& e) {
+        auto day = chaos->last_gameday();
+        seen.push_back({e.id, is_finished(e.state), chaos->busy(), day && day->finished, day ? day->passed : -1});
+    });
+    auto g = chaos->gameday();
+    ASSERT_EQ(g.status, ChaosEngine::Status::Started);
+    while (chaos->run_next()) {}
+
+    std::vector<Seen> done;
+    for (const auto& s : seen) {
+        if (s.finished) done.push_back(s);
+    }
+    ASSERT_EQ(done.size(), 3u);
+    EXPECT_TRUE(done[0].busy);            // two more queued
+    EXPECT_FALSE(done[0].day_finished);
+    EXPECT_TRUE(done[1].busy);
+    EXPECT_FALSE(done[2].busy);           // the last verdict: idle...
+    EXPECT_TRUE(done[2].day_finished);    // ...and scored
+    EXPECT_EQ(done[2].day_passed, 2);
+}
+
 TEST_F(ChaosFixture, AbortStopsTheExperimentAndReverts) {
     make();
     auto g = chaos->gameday();

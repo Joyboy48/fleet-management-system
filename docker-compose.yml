@@ -64,6 +64,9 @@ services:
       FLEET_CHAOS_FILE: /app/deploy/chaos.json
       FLEET_HEALTH_INTERVAL: "2"
       FLEET_CORS_ORIGIN: http://localhost:${FLEET_HTTP_PORT:-8000}
+      # Where the dashboard (in your browser) finds them: the published ports.
+      FLEET_PROMETHEUS_URL: http://localhost:9090
+      FLEET_GRAFANA_URL: http://localhost:3001
     volumes:
       - controller-keys:/secrets:ro
       - controller-data:/app/controller/data

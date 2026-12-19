@@ -26,6 +26,20 @@ static bool parse_int(const std::string& s, int min, int max, int& out) {
     }
 }
 
+// http(s)://host[...] with no whitespace, quotes or angle brackets.
+static bool is_web_url(const std::string& url) {
+    const bool scheme = url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0;
+    if (!scheme || url.size() > 2048) return false;
+    const size_t host_at = url.find("://") + 3;
+    if (host_at >= url.size()) return false;
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c >= 0x7f || c == '"' || c == '\'' || c == '<' || c == '>' || c == '`' || c == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool load_config_from_env(Config& cfg, std::string& error) {
     cfg.bind_addr     = env_or("FLEET_BIND_ADDR", cfg.bind_addr);
     cfg.cors_origin   = env_or("FLEET_CORS_ORIGIN", cfg.cors_origin);
@@ -94,6 +108,19 @@ bool load_config_from_env(Config& cfg, std::string& error) {
     std::string timeout = env_or("FLEET_SSH_TIMEOUT", "");
     if (!timeout.empty() && !parse_int(timeout, 1, 3600, cfg.ssh_timeout_sec)) {
         error = "FLEET_SSH_TIMEOUT must be an integer number of seconds in 1-3600";
+        return false;
+    }
+
+    cfg.dashboard_dir  = env_or("FLEET_DASHBOARD_DIR", "");
+    cfg.prometheus_url = env_or("FLEET_PROMETHEUS_URL", cfg.prometheus_url);
+    cfg.grafana_url    = env_or("FLEET_GRAFANA_URL", cfg.grafana_url);
+    // The dashboard puts these in links and fetches; only plain web URLs.
+    if (!is_web_url(cfg.prometheus_url)) {
+        error = "FLEET_PROMETHEUS_URL must be an http:// or https:// URL";
+        return false;
+    }
+    if (!is_web_url(cfg.grafana_url)) {
+        error = "FLEET_GRAFANA_URL must be an http:// or https:// URL";
         return false;
     }
     return true;

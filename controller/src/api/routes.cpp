@@ -2,12 +2,14 @@
 
 #include "api/alert_webhook.h"
 #include "api/auth_guard.h"
+#include "api/json_views.h"
 #include "app/config.h"
 #include "core/chaos.h"
 #include "core/node_registry.h"
 #include "core/remediation_engine.h"
 #include "core/validation.h"
 #include "infra/audit_logger.h"
+#include "infra/event_bus.h"
 #include "infra/metrics.h"
 #include "infra/prometheus_targets.h"
 #include "infra/ssh_executor.h"
@@ -17,8 +19,8 @@
 
 #include <algorithm>
 #include <chrono>
-#include <ctime>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -28,10 +30,17 @@ namespace {
 
 constexpr size_t kMaxBodyBytes    = 64 * 1024;
 constexpr size_t kMaxCommandBytes = 4096;
+// Each open stream holds an httplib worker thread while it waits. That can't
+// starve the REST API: the pool starts at max(8, cores-1) threads and grows on
+// demand to 4x that (CPPHTTPLIB_THREAD_POOL_MAX_COUNT) whenever none is idle,
+// so 8 streams leave at least 24 workers for everything else.
+constexpr size_t kMaxEventStreams = 8;
+constexpr std::chrono::seconds kKeepAlive{15};
 
-// Remote output can contain invalid UTF-8; replace it rather than throw.
-std::string dump(const json& j, int indent = -1) {
-    return j.dump(indent, ' ', false, json::error_handler_t::replace);
+std::string dump(const json& j, int indent = -1) { return dump_json(j, indent); }
+
+void publish(AppContext& ctx, const char* type, const json& data) {
+    if (ctx.events) ctx.events->publish(type, dump(data));
 }
 
 void json_error(httplib::Response& res, int status, const std::string& msg) {
@@ -165,15 +174,14 @@ void handle_register(AppContext& ctx, const httplib::Request& req, httplib::Resp
 
     ctx.audit.log_event(ctx.auth.actor_id(), req.remote_addr, "register", node.name, "success",
                         endpoint_of(node));
+    publish(ctx, "node", {{"kind", "registered"}, {"node", to_json(node)}});
     res.set_content(dump(resp), "application/json");
 }
 
 // ── GET /nodes ─────────────────────────────────────────────────────────────
 void handle_list_nodes(AppContext& ctx, const httplib::Request&, httplib::Response& res) {
     json out = json::array();
-    for (const auto& n : ctx.registry.snapshot()) {
-        out.push_back({{"name", n.name}, {"ip", n.ip}, {"port", n.port}, {"status", to_string(n.status)}});
-    }
+    for (const auto& n : ctx.registry.snapshot()) out.push_back(to_json(n));
     res.set_content(dump(out, 4), "application/json");
 }
 
@@ -215,6 +223,9 @@ void handle_command(AppContext& ctx, const httplib::Request& req, httplib::Respo
                         r.ok ? "success" : "failure",
                         r.ok ? command : command + " | error: " + r.error,
                         r.exit_status);
+    // For the live view: who ran what where, never the output.
+    publish(ctx, "command", {{"node", target->name}, {"user", user}, {"command", command.substr(0, 200)},
+                             {"ok", r.ok}, {"exit_status", r.exit_status}});
 
     json resp = {
         {"node", target->name},
@@ -273,45 +284,11 @@ void handle_delete_node(AppContext& ctx, const httplib::Request& req, httplib::R
 
     ctx.audit.log_event(ctx.auth.actor_id(), req.remote_addr, "delete", node.name, "success",
                         endpoint_of(node));
+    publish(ctx, "node", {{"kind", "removed"}, {"node", to_json(node)}});
     res.set_content(dump(resp), "application/json");
 }
 
 // ── Self-healing ───────────────────────────────────────────────────────────
-
-std::string iso8601(const std::chrono::system_clock::time_point& tp) {
-    std::time_t t = std::chrono::system_clock::to_time_t(tp);
-    struct tm tm_buf{};
-    gmtime_r(&t, &tm_buf);
-    char buf[32];
-    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_buf);
-    return buf;
-}
-
-json to_json(const Remediation& r) {
-    auto opt_time = [](const std::optional<Remediation::TimePoint>& t) {
-        return t ? json(iso8601(*t)) : json(nullptr);
-    };
-    json j = {
-        {"id", r.id},
-        {"runbook", r.runbook},
-        {"alert", r.alert},
-        {"node", r.node},
-        {"source", r.source},
-        {"mode", to_string(r.mode)},
-        {"state", to_string(r.state)},
-        {"action", r.action},
-        {"reason", r.reason},
-        {"decided_by", r.decided_by},
-        {"created_at", iso8601(r.created_at)},
-        {"started_at", opt_time(r.started_at)},
-        {"finished_at", opt_time(r.finished_at)},
-        {"recovered_at", opt_time(r.recovered_at)},
-        {"recovery_seconds", r.recovery_seconds ? json(*r.recovery_seconds) : json(nullptr)},
-        {"exit_status", r.exit_status},
-        {"output", r.output},
-    };
-    return j;
-}
 
 // POST /alerts/webhook: Alertmanager notifications -> remediation signals.
 // Always answers 200 for a well-formed payload (even if every alert is
@@ -363,14 +340,8 @@ void handle_list_remediations(AppContext& ctx, const httplib::Request& req, http
     auto s = ctx.remediation.summary();
     json items = json::array();
     for (const auto& r : ctx.remediation.recent(limit)) items.push_back(to_json(r));
-    json summary = {
-        {"total", s.total}, {"succeeded", s.succeeded}, {"failed", s.failed},
-        {"pending_approval", s.pending_approval}, {"skipped", s.skipped},
-        {"dry_run", s.dry_run}, {"rejected", s.rejected}, {"recoveries", s.recoveries},
-        {"avg_recovery_seconds", s.avg_recovery_seconds},
-        {"last_recovery_seconds", s.last_recovery_seconds},
-    };
-    res.set_content(dump(json{{"summary", summary}, {"items", items}}), "application/json");
+    res.set_content(dump(json{{"summary", to_json(s)}, {"items", items}}), "application/json");
+
 }
 
 // POST /remediations/:id/approve  |  /reject
@@ -410,29 +381,6 @@ void handle_list_runbooks(AppContext& ctx, const httplib::Request&, httplib::Res
 
 // ── Chaos ────────────────────────────────────────────────────────────────────
 
-json to_json(const Experiment& e) {
-    auto opt_num = [](const std::optional<double>& v) { return v ? json(*v) : json(nullptr); };
-    json timeline = json::array();
-    for (const auto& ev : e.timeline) timeline.push_back({{"at", ev.at}, {"what", ev.what}});
-    return {
-        {"id", e.id},
-        {"gameday_id", e.gameday_id.empty() ? json(nullptr) : json(e.gameday_id)},
-        {"fault", e.fault},
-        {"node", e.node.empty() ? json(nullptr) : json(e.node)},
-        {"hypothesis", to_string(e.hypothesis)},
-        {"state", to_string(e.state)},
-        {"verdict", e.verdict},
-        {"created_at", iso8601(e.created_at)},
-        {"started_at", e.started_at ? json(iso8601(*e.started_at)) : json(nullptr)},
-        {"finished_at", e.finished_at ? json(iso8601(*e.finished_at)) : json(nullptr)},
-        {"detected_after", opt_num(e.detected_after)},
-        {"fixed_after", opt_num(e.fixed_after)},
-        {"healthy_after", opt_num(e.healthy_after)},
-        {"remediation_id", e.remediation_id.empty() ? json(nullptr) : json(e.remediation_id)},
-        {"timeline", timeline},
-    };
-}
-
 bool chaos_enabled(AppContext& ctx, httplib::Response& res) {
     if (ctx.chaos) return true;
     json_error(res, 403, "chaos mode is disabled (start the controller with FLEET_CHAOS=1)");
@@ -469,11 +417,8 @@ void handle_chaos_status(AppContext& ctx, const httplib::Request&, httplib::Resp
     json experiments = json::array();
     for (const auto& e : ctx.chaos->recent(20)) experiments.push_back(to_json(e));
     json gameday = nullptr;
-    if (auto g = ctx.chaos->last_gameday()) {
-        gameday = {{"id", g->id}, {"experiments", g->experiment_ids}, {"finished", g->finished},
-                   {"passed", g->passed}, {"failed", g->failed}, {"aborted", g->aborted},
-                   {"avg_heal_seconds", g->avg_heal_seconds}};
-    }
+    if (auto g = ctx.chaos->last_gameday()) gameday = to_json(*g);
+
     res.set_content(dump(json{{"enabled", true},
                               {"targets", cfg.all_targets ? json("*") : json(cfg.targets)},
                               {"faults", faults},
@@ -495,6 +440,77 @@ void handle_chaos_run(AppContext& ctx, const httplib::Request& req, httplib::Res
                         r.status == ChaosEngine::Status::Started ? "success" : "refused",
                         "fault=" + fault + (r.id.empty() ? " " + r.reason : " id=" + r.id));
     send_start_result(res, r);
+}
+
+// ── GET /events ──────────────────────────────────────────────────────────────
+// Server-Sent Events: node, probe, remediation, chaos and command events as
+// they happen, in the same JSON shapes as the REST API. Authenticated like
+// every other route (X-API-Key), so clients read it with fetch() streaming
+// rather than EventSource, which can't send headers. Resumes from
+// Last-Event-ID (or ?since=); an "resync" event means events were missed and
+// the client should re-fetch its snapshot.
+void handle_events(AppContext& ctx, const httplib::Request& req, httplib::Response& res) {
+    if (!ctx.events) return json_error(res, 404, "event stream is not enabled");
+    if (!ctx.events->try_subscribe(kMaxEventStreams)) {
+        res.set_header("Retry-After", "5");
+        return json_error(res, 503, "too many open event streams");
+    }
+
+    uint64_t after = ctx.events->last_id();
+    std::string resume = req.get_header_value("Last-Event-ID");
+    if (resume.empty() && req.has_param("since")) resume = req.get_param_value("since");
+    if (!resume.empty()) {
+        try {
+            size_t idx = 0;
+            uint64_t v = std::stoull(resume, &idx);
+            if (idx == resume.size()) after = v;
+        } catch (...) {
+            // Unparseable: start from now.
+        }
+    }
+
+    res.set_header("Cache-Control", "no-cache");
+    res.set_header("X-Accel-Buffering", "no");   // don't let a proxy buffer the stream
+
+    struct Cursor {
+        uint64_t after;
+        bool     greeted = false;
+    };
+    auto cursor = std::make_shared<Cursor>(Cursor{after});
+    EventBus* bus = ctx.events;
+    res.set_chunked_content_provider(
+        "text/event-stream",
+        [bus, cursor](size_t, httplib::DataSink& sink) {
+            std::string out;
+            if (!cursor->greeted) {
+                cursor->greeted = true;
+                out = "retry: 3000\n" +
+                      format_sse({0, "hello", dump(json{{"last_id", bus->last_id()}})});
+                return sink.write(out.data(), out.size());
+            }
+            auto batch = bus->wait(cursor->after, kKeepAlive);
+            if (batch.closed) {
+                sink.done();
+                return true;
+            }
+            if (batch.gap) out += format_sse({0, "resync", "{}"});
+            for (const auto& e : batch.events) out += format_sse(e);
+            cursor->after = batch.last_id;
+            if (out.empty()) out = ": keep-alive\n\n";   // also detects a client that went away
+            return sink.write(out.data(), out.size());
+        },
+        [bus](bool) { bus->unsubscribe(); });
+}
+
+// ── GET /ui/config ───────────────────────────────────────────────────────────
+// What the dashboard needs to know about its surroundings.
+void handle_ui_config(AppContext& ctx, const httplib::Request&, httplib::Response& res) {
+    res.set_content(dump(json{{"prometheus_url", ctx.cfg.prometheus_url},
+                              {"grafana_url", ctx.cfg.grafana_url},
+                              {"health_interval_seconds", ctx.cfg.health_interval_sec},
+                              {"chaos_enabled", ctx.chaos != nullptr},
+                              {"events", ctx.events != nullptr}}),
+                    "application/json");
 }
 
 }  // namespace (reopened below)
@@ -553,6 +569,10 @@ void register_routes(httplib::Server& server, AppContext& ctx) {
     server.Get("/runbooks",
                protect(ctx, [&ctx](auto& req, auto& res) { handle_list_runbooks(ctx, req, res); }));
 
+    // Live view
+    server.Get("/events", protect(ctx, [&ctx](auto& req, auto& res) { handle_events(ctx, req, res); }));
+    server.Get("/ui/config", protect(ctx, [&ctx](auto& req, auto& res) { handle_ui_config(ctx, req, res); }));
+
     // Public: Prometheus scrapes this; counters only, no secrets.
     server.Get("/metrics", [&ctx](const httplib::Request&, httplib::Response& res) {
         res.set_content(ctx.metrics.render(), "text/plain; version=0.0.4; charset=utf-8");
@@ -569,7 +589,7 @@ void register_routes(httplib::Server& server, AppContext& ctx) {
     // CORS pre-flight
     server.Options(".*", [](const httplib::Request&, httplib::Response& res) {
         res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-        res.set_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key");
+        res.set_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Last-Event-ID");
         res.set_header("Access-Control-Max-Age", "600");
         res.status = 204;
     });

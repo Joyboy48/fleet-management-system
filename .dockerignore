@@ -12,3 +12,7 @@ monitoring/grafana/data
 **/.api_key
 **/*.o
 **/*.d
+
+# Web UI (dashboard/): dependencies and build output
+dashboard/node_modules/
+dashboard/dist/

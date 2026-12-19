@@ -92,8 +92,23 @@ check "audit logs denied target"     "$(grep -c '"result":"denied"' /proj/contro
 check "security headers present" "$(curl -s -D - -o /dev/null $API/health | grep -ci 'x-content-type-options: nosniff')" "1"
 check "dashboard still served"   "$(code $API/)" "200"
 
-# brute force: earlier tests caused 2 failures from 127.0.0.1; 8 more reaches the limit of 10
-for i in $(seq 1 8); do code -H 'X-API-Key: bad-bad-bad-bad-bad' $API/nodes >/dev/null; done
+# --- live event stream (GET /events, Server-Sent Events) ---
+check "/events without key -> 401" "$(code $API/events)" "401"
+check "/events is an event stream" \
+  "$(curl -s -D - -o /dev/null --max-time 1 -H "X-API-Key: $KEY" $API/events | grep -ci '^content-type: text/event-stream')" "1"
+( curl -sN --max-time 4 -H "X-API-Key: $KEY" $API/events > /tmp/sse ) &
+SSEPID=$!; sleep 1
+code -X POST -H "X-API-Key: $KEY" -d '{"node":"box1","user":"ops","command":"true"}' $API/command >/dev/null
+wait $SSEPID
+check "/events greets with hello"           "$(grep -c '^event: hello' /tmp/sse)" "1"
+check "/events streams the command live"    "$(grep -c '^event: command' /tmp/sse)" "1"
+EVID=$(grep -B1 '^event: command' /tmp/sse | sed -n 's/^id: //p')
+check "/events replays from Last-Event-ID" \
+  "$(curl -sN --max-time 2 -H "X-API-Key: $KEY" -H "Last-Event-ID: $((EVID-1))" $API/events | grep -c '^event: command')" "1"
+check "/ui/config -> prometheus url" "$(curl -s -H "X-API-Key: $KEY" $API/ui/config | jq -r '.prometheus_url')" "http://localhost:9090"
+
+# brute force: earlier tests caused 3 failures from 127.0.0.1; 7 more reaches the limit of 10
+for i in $(seq 1 7); do code -H 'X-API-Key: bad-bad-bad-bad-bad' $API/nodes >/dev/null; done
 check "lockout after 10 failures -> 429" "$(code -H "X-API-Key: $KEY" $API/nodes)" "429"
 
 check "oversized body rejected -> 413" \

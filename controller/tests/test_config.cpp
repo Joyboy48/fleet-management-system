@@ -10,6 +10,7 @@ const char* const kVars[] = {
     "FLEET_API_KEY", "FLEET_API_KEY_FILE", "FLEET_ALLOW_NO_AUTH", "FLEET_BIND_ADDR", "FLEET_PORT", "FLEET_CORS_ORIGIN",
     "FLEET_SSH_KEY", "FLEET_SSH_KNOWN_HOSTS", "FLEET_SSH_HOST_KEY_POLICY",
     "FLEET_ALLOW_SSH_PASSWORD", "FLEET_SSH_TIMEOUT", "FLEET_HEALTH_INTERVAL", "FLEET_CHAOS", "FLEET_CHAOS_FILE",
+    "FLEET_DASHBOARD_DIR", "FLEET_PROMETHEUS_URL", "FLEET_GRAFANA_URL",
 };
 const char* const kGoodKey = "0123456789abcdef0123";
 
@@ -138,5 +139,30 @@ TEST_F(ConfigTest, RejectsBadValues) {
         std::string err;
         EXPECT_FALSE(load_config_from_env(c, err)) << var << "=" << value;
         unsetenv(var);
+    }
+}
+
+TEST_F(ConfigTest, DashboardUrls) {
+    setenv("FLEET_API_KEY", kGoodKey, 1);
+    Config c;
+    std::string err;
+    ASSERT_TRUE(load_config_from_env(c, err)) << err;
+    EXPECT_EQ(c.prometheus_url, "http://localhost:9090");
+    EXPECT_EQ(c.grafana_url, "http://localhost:3001");
+    EXPECT_TRUE(c.dashboard_dir.empty());
+
+    setenv("FLEET_PROMETHEUS_URL", "https://prom.example.com:9443/prometheus", 1);
+    setenv("FLEET_GRAFANA_URL", "http://grafana.internal", 1);
+    setenv("FLEET_DASHBOARD_DIR", "/srv/fleet-ui", 1);
+    ASSERT_TRUE(load_config_from_env(c, err)) << err;
+    EXPECT_EQ(c.prometheus_url, "https://prom.example.com:9443/prometheus");
+    EXPECT_EQ(c.grafana_url, "http://grafana.internal");
+    EXPECT_EQ(c.dashboard_dir, "/srv/fleet-ui");
+
+    // The dashboard turns these into links: only plain http(s) URLs.
+    for (const char* bad : {"javascript:alert(1)", "ftp://x", "http://", "http://a b", "http://x\"onmouseover=", "localhost:9090"}) {
+        setenv("FLEET_GRAFANA_URL", bad, 1);
+        EXPECT_FALSE(load_config_from_env(c, err)) << bad;
+        EXPECT_NE(err.find("FLEET_GRAFANA_URL"), std::string::npos);
     }
 }

@@ -30,6 +30,11 @@ struct Config {
     // --- Chaos (off unless explicitly enabled) ---
     bool        chaos_enabled = false;                 // FLEET_CHAOS=1
     std::string chaos_path;                            // FLEET_CHAOS_FILE (default: controller/config/chaos.json)
+
+    // --- Dashboard ---
+    std::string dashboard_dir;                                 // FLEET_DASHBOARD_DIR (default: dashboard/dist)
+    std::string prometheus_url = "http://localhost:9090";      // FLEET_PROMETHEUS_URL, as the browser reaches it
+    std::string grafana_url    = "http://localhost:3001";      // FLEET_GRAFANA_URL, as the browser reaches it
 };
 
 // Parses the environment. On invalid configuration, writes the reason to

@@ -164,6 +164,16 @@ if ! make 2>&1; then
 fi
 echo "  Build successful."
 
+# The web UI is a Vite app; the controller serves dashboard/dist.
+if command -v npm >/dev/null 2>&1; then
+    echo "  Building the web UI..."
+    if ! (cd "$PROJECT_ROOT/dashboard" && npm ci --no-audit --no-fund --loglevel=error && npm run build --silent) >/tmp/dashboard-build.log 2>&1; then
+        echo "  [WARN] Web UI build failed (see /tmp/dashboard-build.log). The API still works."
+    fi
+elif [ ! -f "$PROJECT_ROOT/dashboard/dist/index.html" ]; then
+    echo "  [WARN] npm not found: the web UI is not built (install Node.js 20+). The API still works."
+fi
+
 echo ""
 echo "[STEP 6] Starting Fleet Controller..."
 # Local demo nodes have no pre-recorded host keys; trust on first use.
