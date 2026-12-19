@@ -15,8 +15,8 @@
                                    │ HTTP REST API (X-API-Key)
                ┌───────────────────┼───────────────────┐
                ▼                   ▼                   ▼
-         Web Dashboard         Prometheus          SSH Targets
-         (index.html)          (:9090)           (registered nodes only)
+       Mission-control UI      Prometheus          SSH Targets
+      (React, live /events)    (:9090)           (registered nodes only)
                │                   │
                │          file_sd_configs
                │             targets.json ──▶ Alertmanager (:9093)
@@ -45,7 +45,8 @@ The controller is split into layers. Dependencies only point downwards:
 |---|---|---|
 | `app/` | `config` | Reads and validates `FLEET_*` environment variables. Secure defaults. |
 | `api/` | `auth_guard` | API key check (constant time) and per-client brute-force lockout. Takes an injectable clock for tests. |
-| | `routes` | HTTP handlers. Validates input, calls core and infra, writes audit events. Gets its dependencies through `AppContext`, not globals. |
+| | `routes` | HTTP handlers. Validates input, calls core and infra, writes audit events and live events. Gets its dependencies through `AppContext`, not globals. |
+| | `json_views` | The JSON shape of nodes, remediations and experiments, shared by the REST responses and the live events so the two never drift apart. |
 | `core/` | `node`, `validation` | Node model (`NodeStatus` enum) and input validators. |
 | | `node_registry` | Thread-safe in-memory node set, written through to `NodeStore`. Allocates ports per host. |
 | | `health_monitor` | Probes nodes in parallel (bounded) on its own thread. Stoppable, with an injectable probe for tests. Reports UP/DOWN transitions. |
@@ -57,6 +58,7 @@ The controller is split into layers. Dependencies only point downwards:
 | | `prometheus_targets` | Atomic, serialised updates to Prometheus' `file_sd` file. |
 | | `audit_logger` | Append-only JSON-lines audit trail. |
 | | `metrics` | Prometheus text-format counters and gauges. |
+| | `event_bus` | Ring buffer of the last 512 live events with increasing ids. Streams wait on it with a timeout. Reports a gap when a client fell behind or the controller restarted. |
 | | `chaos_loader` | Validates `chaos.json`: explicit targets, known placeholders, ranges. |
 | | `runbook_loader` | Validates and loads `config/runbooks.json`. Fails fast on any error. |
 | | `action_executor` | Runs runbook actions: local via `fork`/`execvp` (no shell, own process group, timeout kills the group), or over SSH. |
@@ -70,7 +72,36 @@ The controller is split into layers. Dependencies only point downwards:
 2. Prometheus reads `targets.json` (file-based service discovery) and scrapes every 15s
 3. Alert rules (`alerts.yml`) fire to Alertmanager
 4. Grafana queries Prometheus and renders the Fleet Overview dashboard (auto-provisioned)
-5. The web dashboard embeds Grafana in an iframe
+5. The UI reads per-node CPU and memory straight from Prometheus' HTTP API (`FLEET_PROMETHEUS_URL`) and links to Grafana
+
+---
+
+## Live Events
+
+The UI never polls while it's connected. Everything that changes is published to the `EventBus`, and `GET /events` streams it as Server-Sent Events:
+
+```
+HealthMonitor ─ each cycle ─────────▶ probe
+              ─ UP/DOWN transition ─▶ node (status)
+routes ─ register / remove ─────────▶ node
+       ─ POST /command ─────────────▶ command   (never the output)          EventBus ──▶ GET /events ──▶ browser
+RemediationEngine ─ on_change ──────▶ remediation                          (512 events,  (≤ 8 streams)
+ChaosEngine ─ on_change ────────────▶ chaos                                 ids 1, 2, …)
+```
+
+- **Publishing never blocks on a client.** `publish()` appends to the ring buffer under a short lock and wakes the waiting streams. A slow browser only slows its own stream.
+- **One HTTP worker per stream.** Each open stream holds a cpp-httplib worker thread, waiting up to 15 s at a time (then a keep-alive comment). Streams are capped at 8 so they can never use up the pool; the 9th gets `503` with `Retry-After`.
+- **Resuming.** A client that reconnects sends `Last-Event-ID`. If those events are still in the buffer it gets exactly what it missed. If not, or if the id is *ahead* of the bus (the controller restarted), it gets a `resync` event and reloads its state over REST.
+- **Same JSON as REST.** Events are built with `json_views`, so an event's node or remediation has the same shape as the one `GET /nodes` or `GET /remediations` returns.
+- **Why not `EventSource`?** The browser's `EventSource` can't send headers, and the API key belongs in `X-API-Key`, not a URL that ends up in logs. The UI reads the stream with `fetch()` and its own small parser.
+
+### The UI
+
+`dashboard/` is a Vite + React + TypeScript app. The controller serves its build (`dashboard/dist`).
+
+- `src/api/` holds the REST client, the SSE parser and the reconnecting stream (backoff up to 15 s).
+- `src/state/fleet.ts` is a **pure reducer**: REST snapshots and live events go in, and nodes, remediations, experiments, the activity feed and short-lived map effects come out. It has no I/O, so Vitest covers it directly.
+- If the stream drops, the UI polls every 3 s until it's back. While it's live, it still does a full refresh every 30 s as a safety net.
 
 ---
 
@@ -140,7 +171,7 @@ revert (always, also on abort / shutdown) ──▶ PASSED | FAILED | ABORTED
 ## Concurrency
 | Thread | What it does |
 |---|---|
-| main | Runs `httplib::Server::listen`, which uses a worker pool for requests |
+| main | Runs `httplib::Server::listen`, which uses a worker pool for requests. Each open `/events` stream holds one worker (at most 8). |
 | health monitor | One probe cycle every 5s. Probes run on short-lived `std::async` tasks, at most 16 at a time. |
 | remediation worker | Runs queued remediations one at a time, outside the engine lock |
 | chaos worker | Runs queued chaos experiments one at a time (only with `FLEET_CHAOS=1`) |
@@ -151,6 +182,7 @@ Shared state and how it's protected:
 - **`NodeRegistry`** has one internal mutex. Health probes run **outside** the lock: the monitor takes a snapshot, probes, then applies the results keyed by `ip:port`. Nodes added or removed meanwhile are handled correctly, and a slow node never blocks the API.
 - **`NodeStore`**, **`PrometheusTargets`**, **`AuditLogger`** and **`AuthGuard`** each serialise their own state with an internal mutex.
 - **`MetricsRegistry`** uses atomics.
+- **`EventBus`** has one mutex and a condition variable. Engine listeners publish to it **outside** the engines' own locks.
 
 Every unit test also runs under ThreadSanitizer in CI. It already caught one real race: `std::gmtime`'s shared buffer in the audit logger.
 
@@ -158,4 +190,4 @@ Every unit test also runs under ThreadSanitizer in CI. It already caught one rea
 
 ## Shutdown
 
-`SIGTERM` → the signal thread calls `server.stop()` → `listen()` returns → `ChaosEngine::stop()` aborts and reverts any running fault → `HealthMonitor::stop()` wakes the monitor's sleep and joins it → `RemediationEngine::stop()` joins the worker → the destructors close SQLite. Exit code 0.
+`SIGTERM` → the signal thread closes the `EventBus` (every open stream ends at once instead of waiting out its 15 s keep-alive) → `server.stop()` → `listen()` returns → `ChaosEngine::stop()` aborts and reverts any running fault → `HealthMonitor::stop()` wakes the monitor's sleep and joins it → `RemediationEngine::stop()` joins the worker → the destructors close SQLite. Exit code 0.

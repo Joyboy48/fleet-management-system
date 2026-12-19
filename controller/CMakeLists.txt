@@ -53,6 +53,8 @@ add_library(fleet_core STATIC
   src/api/auth_guard.cpp
   src/api/alert_webhook.cpp
   src/infra/chaos_loader.cpp
+  src/api/json_views.cpp
+  src/infra/event_bus.cpp
   src/api/routes.cpp
 )
 target_include_directories(fleet_core PUBLIC src)
@@ -92,6 +94,7 @@ if(FLEET_BUILD_TESTS)
     tests/test_action_executor.cpp
     tests/test_alert_webhook.cpp
     tests/test_chaos.cpp
+    tests/test_event_bus.cpp
   )
   target_link_libraries(fleet_tests PRIVATE fleet_core SQLite::SQLite3 GTest::gtest_main)
   target_compile_definitions(fleet_tests PRIVATE FLEET_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

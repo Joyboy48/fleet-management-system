@@ -6,6 +6,7 @@
 //   api/    auth guard and HTTP routes
 
 #include "api/auth_guard.h"
+#include "api/json_views.h"
 #include "api/routes.h"
 #include "app/config.h"
 #include "core/chaos.h"
@@ -15,12 +16,14 @@
 #include "infra/action_executor.h"
 #include "infra/audit_logger.h"
 #include "infra/chaos_loader.h"
+#include "infra/event_bus.h"
 #include "infra/metrics.h"
 #include "infra/node_store.h"
 #include "infra/prometheus_targets.h"
 #include "infra/runbook_loader.h"
 
 #include "httplib.h"
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -34,6 +37,7 @@
 #include <unistd.h>
 
 namespace fs = std::filesystem;
+using json = nlohmann::json;
 
 namespace {
 
@@ -54,13 +58,14 @@ struct Paths {
     std::string chaos;
 };
 
-// Layout: <root>/controller/controller (binary), <root>/monitoring, <root>/dashboard.
+// Layout: <root>/controller/controller (binary), <root>/monitoring,
+// <root>/dashboard/dist (the built web UI).
 Paths resolve_paths() {
     Paths p;
     p.targets   = resolve_path("../monitoring/targets.json");
     p.db        = resolve_path("data/nodes.db");
     p.audit_log = resolve_path("data/audit.log");
-    p.dashboard = resolve_path("../dashboard");
+    p.dashboard = resolve_path("../dashboard/dist");
     p.runbooks  = resolve_path("config/runbooks.json");
     p.chaos     = resolve_path("config/chaos.json");
     return p;
@@ -69,6 +74,17 @@ Paths resolve_paths() {
 bool is_loopback(const std::string& addr) {
     return addr == "127.0.0.1" || addr == "localhost" || addr == "::1";
 }
+
+// Served at "/" when the web UI hasn't been built, instead of a bare 404.
+const char* const kDashboardNotBuilt = R"(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Fleet controller</title>
+<style>body{font:15px/1.6 system-ui,sans-serif;background:#05070d;color:#c9d6e8;max-width:640px;margin:15vh auto;padding:0 24px}
+code{background:#111a2b;padding:2px 6px;border-radius:4px}</style></head>
+<body><h1>Fleet controller is running</h1>
+<p>The web dashboard hasn't been built. Build it once with:</p>
+<p><code>cd dashboard &amp;&amp; npm ci &amp;&amp; npm run build</code></p>
+<p>then restart the controller, or point <code>FLEET_DASHBOARD_DIR</code> at a build. The REST API works either way.</p>
+</body></html>)";
 
 } // namespace
 
@@ -128,6 +144,8 @@ int main() {
     AuditLogger       audit(paths.audit_log);
     MetricsRegistry   metrics;
     AuthGuard         auth(cfg.api_key);
+    EventBus          events;   // live feed for the dashboard (GET /events)
+    auto publish = [&events](const char* type, const json& data) { events.publish(type, dump_json(data)); };
 
     // ── Self-healing ───────────────────────────────────────────────────────
     // A missing runbook file disables self-healing; an invalid one is fatal,
@@ -159,7 +177,11 @@ int main() {
                                   [&executor](const Runbook& rb, const Node& n) { return executor.run(rb, n); });
     // The engine emits each state change and each counted recovery exactly
     // once, so counters here can't double-count or disagree with /remediations.
-    remediation.on_change([&audit, &metrics](const Remediation& r, RemediationEngine::Change change) {
+    remediation.on_change([&audit, &metrics, &publish, &remediation](const Remediation& r,
+                                                                     RemediationEngine::Change change) {
+        publish("remediation", {{"change", change == RemediationEngine::Change::Recovered ? "recovered" : "state"},
+                                {"remediation", to_json(r)},
+                                {"summary", to_json(remediation.summary())}});
         if (change == RemediationEngine::Change::Recovered) {
             metrics.observe_recovery(*r.recovery_seconds);
             audit.log_event("self-healing", "", "recovered:" + r.runbook, r.node, "success",
@@ -178,10 +200,19 @@ int main() {
     const auto interval = std::chrono::seconds(cfg.health_interval_sec);
     HealthMonitor monitor(registry, make_http_metrics_probe(std::min(interval, std::chrono::seconds(3))), interval);
     std::cout << "[INFO] Health check every " << cfg.health_interval_sec << "s\n";
-    monitor.on_cycle([&metrics](const NodeRegistry::Counts& c) { metrics.set_nodes(c.total, c.up); });
+    monitor.on_cycle([&metrics, &publish, &registry](const NodeRegistry::Counts& c) {
+        metrics.set_nodes(c.total, c.up);
+        // One per cycle: the dashboard animates the probes and stays in sync.
+        json nodes = json::array();
+        for (const auto& n : registry.snapshot()) nodes.push_back({{"name", n.name}, {"status", to_string(n.status)}});
+        publish("probe", {{"up", c.up}, {"total", c.total}, {"nodes", nodes}});
+    });
     // The health monitor notices a dead node within one cycle (~5s), well
     // before a Prometheus alert would fire, so it drives NodeDown directly.
-    monitor.on_transition([&remediation](const NodeRegistry::Transition& t) {
+    monitor.on_transition([&remediation, &publish, &registry](const NodeRegistry::Transition& t) {
+        json node = {{"name", t.name}, {"status", to_string(t.to)}};
+        if (auto n = registry.find(t.name)) node = to_json(*n);
+        publish("node", {{"kind", "status"}, {"from", to_string(t.from)}, {"node", node}});
         if (t.to == NodeStatus::Down) {
             remediation.handle({"NodeDown", t.name, true, "health-monitor", "node stopped answering /metrics"});
         } else if (t.to == NodeStatus::Up && t.from == NodeStatus::Down) {
@@ -208,7 +239,12 @@ int main() {
                   << "\n";
         chaos = std::make_unique<ChaosEngine>(registry, remediation, std::move(chaos_cfg),
                                               [&executor](const Runbook& rb, const Node& n) { return executor.run(rb, n); });
-        chaos->on_change([&audit, &metrics](const Experiment& e) {
+        ChaosEngine* engine = chaos.get();
+        chaos->on_change([&audit, &metrics, &publish, engine](const Experiment& e) {
+            auto gameday = engine->last_gameday();
+            publish("chaos", {{"experiment", to_json(e)},
+                              {"busy", engine->busy()},
+                              {"gameday", gameday ? to_json(*gameday) : json(nullptr)}});
             if (e.state == ExperimentState::Running && e.timeline.size() > 1) return;   // timeline ticks
             audit.log_event("chaos", "", "chaos:" + e.fault, e.node, to_string(e.state), e.verdict);
             if (is_finished(e.state)) metrics.record_chaos(e.fault, to_string(e.state));
@@ -219,18 +255,25 @@ int main() {
     }
 
     httplib::Server server;
-    AppContext ctx{cfg, registry, targets, audit, metrics, auth, remediation, chaos.get()};
+    AppContext ctx{cfg, registry, targets, audit, metrics, auth, remediation, chaos.get(), &events};
     register_routes(server, ctx);
 
     // Static dashboard at "/" (API routes take priority).
-    if (!fs::exists(paths.dashboard) || !server.set_mount_point("/", paths.dashboard)) {
-        std::cerr << "[WARN] Dashboard not served (missing: " << paths.dashboard << ")\n";
+    const std::string dashboard = cfg.dashboard_dir.empty() ? paths.dashboard : cfg.dashboard_dir;
+    if (fs::exists(fs::path(dashboard) / "index.html") && server.set_mount_point("/", dashboard)) {
+        std::cout << "[INFO] Dashboard: " << dashboard << "\n";
+    } else {
+        std::cerr << "[WARN] Dashboard not built (no " << dashboard << "/index.html); serving a placeholder\n";
+        server.Get("/", [](const httplib::Request&, httplib::Response& res) {
+            res.set_content(kDashboardNotBuilt, "text/html; charset=utf-8");
+        });
     }
 
     std::thread signal_thread([&] {
         int sig = 0;
         sigwait(&shutdown_signals, &sig);
         std::cout << "[INFO] Received signal " << sig << ", shutting down...\n";
+        events.close();   // ends open /events streams so their workers can exit
         server.stop();
     });
 

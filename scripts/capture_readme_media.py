@@ -13,7 +13,7 @@ installed locally. Each part wants a fresh controller (empty history):
                  python scripts/capture_readme_media.py $part"
     done
 
-Writes docs/images/*.png and *.gif. Breaks a node on purpose (through the
+Writes docs/images/*.png and *.gif. Breaks nodes on purpose (through the
 controller's own chaos API), so only run it against the demo stack.
 """
 
@@ -32,7 +32,8 @@ CONTROLLER = "http://controller:8000"       # for API calls from this script
 DASHBOARD = "http://localhost:8000"         # what the browser opens, as a user would
 OUT = "docs/images"
 KEY = open("/secrets/api_key").read().strip()
-WIDTH = 1280
+WIDTH = 1440
+BG = (3, 5, 10)                             # the UI's background colour
 
 
 def api(method, path, body=None):
@@ -64,6 +65,10 @@ def all_up():
 
 def not_busy():
     return not api("GET", "/chaos")["busy"]
+
+
+def running(fault):
+    return any(e["fault"] == fault and e["state"] == "running" for e in api("GET", "/chaos")["experiments"])
 
 
 def forward(local_port, host, port):
@@ -104,7 +109,7 @@ def forward(local_port, host, port):
     threading.Thread(target=serve, daemon=True).start()
 
 
-def open_dashboard(p):
+def open_dashboard(p, height):
     forward(8000, "controller", 8000)
     forward(3001, "grafana", 3000)
     forward(9090, "prometheus", 9090)
@@ -112,57 +117,75 @@ def open_dashboard(p):
     # Headless Chromium has no locale, and Grafana's app refuses to start
     # without one ("Incorrect locale information provided").
     browser.new_page = lambda _orig=browser.new_page, **kw: _orig(locale="en-US", timezone_id="UTC", **kw)
-    page = browser.new_page(viewport={"width": WIDTH, "height": 900}, device_scale_factor=1)
+    page = browser.new_page(viewport={"width": WIDTH, "height": height}, device_scale_factor=1)
     page.goto(DASHBOARD + "/")
     page.evaluate("k => sessionStorage.setItem('fleet_api_key', k)", KEY)
     page.reload()
-    page.wait_for_selector(".node-card", timeout=20000)
+    page.wait_for_selector("g.node", timeout=20000)
+    page.wait_for_selector(".conn--ok", timeout=20000)   # live event stream connected
+    page.wait_for_timeout(6000)                          # metrics and a few probe pulses
     return browser, page
 
-def frame(page, selector):
-    """One GIF frame: the element, as a palette image."""
-    png = page.locator(selector).screenshot()
-    img = Image.open(io.BytesIO(png)).convert("RGB")
+
+def shot(page, clip_bottom=None, width=None):
+    """One GIF frame: the top of the viewport, optionally scaled down."""
+    clip = None
+    if clip_bottom:
+        clip = {"x": 0, "y": 0, "width": WIDTH, "height": clip_bottom}
+    img = Image.open(io.BytesIO(page.screenshot(clip=clip))).convert("RGB")
+    if width and img.width != width:
+        img = img.resize((width, round(img.height * width / img.width)), Image.Resampling.LANCZOS)
     return img
 
 
 def save_gif(frames, path, ms=500, hold_last=6):
-    # Panels grow as rows are added: pad every frame to the largest size so
-    # nothing is cropped, on the page background colour.
     w = max(f.width for f in frames)
     h = max(f.height for f in frames)
     padded = []
     for f in frames:
-        canvas = Image.new("RGB", (w, h), (13, 17, 23))
+        canvas = Image.new("RGB", (w, h), BG)
         canvas.paste(f, (0, 0))
         padded.append(canvas)
     frames = padded + [padded[-1]] * hold_last
-    pal = [f.quantize(colors=128, method=Image.Quantize.MEDIANCUT) for f in frames]
+    # One palette for the whole GIF, built from frames spread across it, so
+    # the rare colours (a red DOWN, the violet chaos beam) get entries too
+    # and colours don't shift from frame to frame.
+    sample = padded[:: max(1, len(padded) // 8)]
+    strip = Image.new("RGB", (w, h * len(sample)))
+    for i, f in enumerate(sample):
+        strip.paste(f, (0, i * h))
+    palette = strip.quantize(colors=255, method=Image.Quantize.FASTOCTREE)
+    pal = [f.quantize(palette=palette, dither=Image.Dither.NONE) for f in frames]
     pal[0].save(path, save_all=True, append_images=pal[1:], duration=ms, loop=0, optimize=True)
     print(f"wrote {path} ({len(frames)} frames)")
 
 
-def poll_frames(page, selector, seconds, every=0.5, refresh=None):
+def record(page, seconds, every, **kw):
     frames = []
     end = time.time() + seconds
     while time.time() < end:
-        if refresh:
-            page.evaluate(refresh)
         page.wait_for_timeout(int(every * 1000))
-        frames.append(frame(page, selector))
+        frames.append(shot(page, **kw))
     return frames
 
 
+def top_row_bottom(page):
+    """Bottom edge of the fleet map: the top bar plus the map and live feed."""
+    box = page.locator(".panel--map").bounding_box()
+    return int(box["y"] + box["height"] + 16)
+
+
 def stills(browser, page):
-    # Grafana draws a panel only once it is on screen, and a full_page
-    # screenshot leaves a cross-origin iframe below the fold blank: make the
-    # window as tall as the page instead.
-    height = page.evaluate("() => document.documentElement.scrollHeight")
-    page.set_viewport_size({"width": WIDTH, "height": height})
-    page.wait_for_timeout(10000)
+    # The hero shot is the UI mid game day: a fault going in, the feed full
+    # of incidents and fixes, ABORT lit.
+    api("POST", "/chaos/gameday")
+    wait_until(lambda: running("cpu-burn"), timeout=90)
+    page.wait_for_timeout(2500)
     page.screenshot(path=f"{OUT}/dashboard.png")
     print(f"wrote {OUT}/dashboard.png")
-    g = browser.new_page(viewport={"width": WIDTH, "height": 800})
+    wait_until(not_busy)
+
+    g = browser.new_page(viewport={"width": 1280, "height": 800})
     g.goto("http://localhost:3001/d/fleet-node-overview?orgId=1&kiosk&theme=dark&from=now-15m&to=now")
     g.wait_for_timeout(8000)
     g.screenshot(path=f"{OUT}/grafana.png")
@@ -170,35 +193,25 @@ def stills(browser, page):
 
 
 def heal(page):
-    """Kill node2's exporter and watch the fleet bring it back."""
-    region = "#heal-gif-region"
-    page.evaluate("""() => {
-        const wrap = document.createElement('div');
-        wrap.id = 'heal-gif-region';
-        wrap.style.cssText = 'display:grid;gap:20px;grid-column:1 / -1';
-        const fleet = document.getElementById('fleet-section');
-        fleet.parentNode.insertBefore(wrap, fleet);
-        wrap.appendChild(fleet);
-        wrap.appendChild(document.getElementById('heal-section'));
-    }""")
-    frames = [frame(page, region)] * 4
+    """Kill node2's exporter and watch the fleet bring it back: the map, the
+    live feed and the top bar's MTTR."""
+    bottom = top_row_bottom(page)
+    frames = [shot(page, clip_bottom=bottom, width=1100)] * 3
     api("POST", "/chaos/experiments", {"fault": "kill-exporter", "node": "node2"})
-    # Sample every 0.25 s and play at 0.4 s: a slight slow-motion, so the
-    # few seconds a node is DOWN stay on screen long enough to see.
-    frames += poll_frames(page, region, 7, every=0.25, refresh="() => { fetchNodes(); fetchRemediations(); }")
-    save_gif(frames, f"{OUT}/self-healing.gif", ms=400, hold_last=8)
+    # Sample every 0.25 s and play at 0.3 s: slightly slowed, so the few
+    # seconds a node is DOWN stay on screen long enough to see.
+    frames += record(page, 7, every=0.25, clip_bottom=bottom, width=1100)
+    save_gif(frames, f"{OUT}/self-healing.gif", ms=300, hold_last=8)
     wait_until(not_busy)
 
 
 def chaos(page):
-    """A whole game day, sped up."""
-    page.locator("#chaos-section").scroll_into_view_if_needed()
+    """A whole game day, sped up: the full mission-control view."""
     api("POST", "/chaos/gameday")
-    frames = poll_frames(page, "#chaos-section", 40, every=1.0, refresh="() => fetchChaos()")
+    frames = record(page, 42, every=1.0, width=1000)
     wait_until(not_busy)
-    page.evaluate("() => fetchChaos()")
     page.wait_for_timeout(1500)
-    frames.append(frame(page, "#chaos-section"))
+    frames.append(shot(page, width=1000))
     save_gif(frames, f"{OUT}/chaos-gameday.gif", ms=400, hold_last=10)
 
 
@@ -206,8 +219,9 @@ def main():
     part = sys.argv[1] if len(sys.argv) > 1 else "stills"
     if not wait_until(all_up) or not wait_until(not_busy):
         sys.exit("stack is not healthy; run docker compose up first")
+    height = {"stills": 1000, "heal": 900, "chaos": 1240}[part]
     with sync_playwright() as p:
-        browser, page = open_dashboard(p)
+        browser, page = open_dashboard(p, height)
         {"stills": lambda: stills(browser, page), "heal": lambda: heal(page), "chaos": lambda: chaos(page)}[part]()
         browser.close()
 

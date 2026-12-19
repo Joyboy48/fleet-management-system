@@ -345,14 +345,18 @@ void ChaosEngine::execute(const std::string& id) {
     }
     const ChaosFault& f = *config_.find(fault_name);
 
+    // The last step of every experiment. The verdict, the game-day scorecard
+    // and "no longer running" change under one lock, before the listener
+    // runs, so it sees the engine's final state (busy() false after the last
+    // experiment, the scorecard filled in), not the one just before it.
     auto finish = [&](ExperimentState state, const std::string& verdict) {
         update(id, [&](Experiment& e) {
             e.state       = state;
             e.verdict     = verdict;
             e.finished_at = now_();
+            finish_gameday_locked(gameday_id);
+            if (running_ == id) running_.clear();
         });
-        std::lock_guard<std::mutex> lock(mutex_);
-        finish_gameday_locked(gameday_id);
     };
 
     // Steady state first: never break a node that is already unhealthy.
