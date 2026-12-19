@@ -60,7 +60,7 @@ export function TopBar(p: Props) {
       <div className="headline"><Headline up={p.up} down={p.down} total={p.total} fixing={p.fixing} summary={p.summary} /></div>
       <div className="header-actions">
         <button className="btn btn--quiet" onClick={p.onPalette}>Commands <kbd>Ctrl</kbd><kbd>K</kbd></button>
-        {p.grafanaUrl && <a className="btn btn--quiet" href={p.grafanaUrl} target="_blank" rel="noreferrer noopener">Grafana</a>}
+        {p.grafanaUrl && <a className="btn btn--quiet hide-sm" href={p.grafanaUrl} target="_blank" rel="noreferrer noopener">Grafana</a>}
         <button className="btn btn--quiet" onClick={p.onKey}>API key</button>
       </div>
     </header>
